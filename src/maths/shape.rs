@@ -39,8 +39,15 @@ impl Bounds {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Reach {
     Everywhere,
-    Box { min: Vec2, max: Vec2 },
-    Ring { centre: Vec2, inner: Scalar, outer: Scalar },
+    Box {
+        min: Vec2,
+        max: Vec2,
+    },
+    Ring {
+        centre: Vec2,
+        inner: Scalar,
+        outer: Scalar,
+    },
 }
 
 impl Reach {
@@ -139,7 +146,13 @@ impl Reach {
 
     pub fn joined(self, other: Reach) -> Reach {
         match (self.boxed(), other.boxed()) {
-            (Reach::Box { min, max }, Reach::Box { min: low, max: high }) => Reach::Box {
+            (
+                Reach::Box { min, max },
+                Reach::Box {
+                    min: low,
+                    max: high,
+                },
+            ) => Reach::Box {
                 min: vec2(min.x.min(low.x), min.y.min(low.y)),
                 max: vec2(max.x.max(high.x), max.y.max(high.y)),
             },

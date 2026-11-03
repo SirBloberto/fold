@@ -272,8 +272,16 @@ fn wave(a: Range, value: fn(f32) -> f32, peak: f64) -> Range {
         at + turns * TAU <= hi + edge
     };
     let ends = [value(a.lo), value(a.hi)];
-    let top = if reaches(peak) { 1.0 } else { ends[0].max(ends[1]) + WAVE_SLACK };
-    let bottom = if reaches(peak + PI) { -1.0 } else { ends[0].min(ends[1]) - WAVE_SLACK };
+    let top = if reaches(peak) {
+        1.0
+    } else {
+        ends[0].max(ends[1]) + WAVE_SLACK
+    };
+    let bottom = if reaches(peak + PI) {
+        -1.0
+    } else {
+        ends[0].min(ends[1]) - WAVE_SLACK
+    };
     Range {
         minus_zero: true,
         ..Range::between(bottom.max(-1.0), top.min(1.0))
@@ -313,9 +321,15 @@ mod tests {
         let samples = [f32::NAN, -3.0, -0.5, 0.0, 2.0, 7.0];
         let ranges = [
             Range::between(-1.0, 3.0),
-            Range { nan: true, ..Range::between(-1.0, 3.0) },
+            Range {
+                nan: true,
+                ..Range::between(-1.0, 3.0)
+            },
             Range::between(2.0, 9.0),
-            Range { nan: true, ..Range::between(-4.0, 0.0) },
+            Range {
+                nan: true,
+                ..Range::between(-4.0, 0.0)
+            },
         ];
         for a in ranges {
             for b in ranges {
@@ -323,8 +337,14 @@ mod tests {
                 let high = of_op(Op::Max, [a, b, Range::ANY]);
                 for x in samples.into_iter().filter(|&x| holds(a, x)) {
                     for y in samples.into_iter().filter(|&y| holds(b, y)) {
-                        assert!(holds(low, float::min(x, y)), "min({x}, {y}) outside {low:?}");
-                        assert!(holds(high, float::max(x, y)), "max({x}, {y}) outside {high:?}");
+                        assert!(
+                            holds(low, float::min(x, y)),
+                            "min({x}, {y}) outside {low:?}"
+                        );
+                        assert!(
+                            holds(high, float::max(x, y)),
+                            "max({x}, {y}) outside {high:?}"
+                        );
                     }
                 }
             }
@@ -348,13 +368,19 @@ mod tests {
             let centre = (next() - 0.5) * 2.0 * 8000.0 / (1.0 + (case % 7) as f32 * 300.0);
             let width = next() * next() * 5.9;
             let input = Range::between(centre - width / 2.0, centre + width / 2.0);
-            for (op, value) in [(Op::Sin, float::sin as fn(f32) -> f32), (Op::Cos, float::cos)] {
+            for (op, value) in [
+                (Op::Sin, float::sin as fn(f32) -> f32),
+                (Op::Cos, float::cos),
+            ] {
                 let range = of_op(op, [input, Range::ANY, Range::ANY]);
                 for i in 0..=400 {
                     let x = input.lo + (input.hi - input.lo) * i as f32 / 400.0;
                     let x = x.clamp(input.lo, input.hi);
                     let got = value(x);
-                    assert!(holds(range, got), "{op:?}({x}) = {got} outside {range:?} for {input:?}");
+                    assert!(
+                        holds(range, got),
+                        "{op:?}({x}) = {got} outside {range:?} for {input:?}"
+                    );
                 }
             }
         }

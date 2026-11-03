@@ -5,7 +5,9 @@ fn time_of(source: &str) -> f32 {
     source
         .lines()
         .find_map(|line| line.strip_prefix("// time "))
-        .map_or(0.0, |seconds| seconds.trim().parse().expect("a time is a number"))
+        .map_or(0.0, |seconds| {
+            seconds.trim().parse().expect("a time is a number")
+        })
 }
 
 fn files() -> Vec<PathBuf> {
@@ -32,7 +34,10 @@ fn every_file_matches_its_reference() {
     assert!(!files.is_empty(), "no conformance files");
     let mut failures = Vec::new();
     for file in &files {
-        let name = file.file_stem().expect("a file has a name").to_string_lossy();
+        let name = file
+            .file_stem()
+            .expect("a file has a name")
+            .to_string_lossy();
         let source = fs::read_to_string(file).expect("a conformance file is text");
         let (got, kind, other) = match fold::load(&source) {
             Ok(mut picture) => (picture.png(time_of(&source)), "png", "txt"),
@@ -48,14 +53,19 @@ fn every_file_matches_its_reference() {
             Ok(want) if kind == "txt" => text(&want) == text(&got),
             Ok(want) => want == got,
             Err(_) => {
-                failures.push(format!("{name}: no {kind} reference (run with FOLD_BLESS=1)"));
+                failures.push(format!(
+                    "{name}: no {kind} reference (run with FOLD_BLESS=1)"
+                ));
                 continue;
             }
         };
         if !same {
             let path = actual.join(format!("{name}.{kind}"));
             fs::write(&path, &got).expect("the actual output can be written");
-            failures.push(format!("{name}: differs from its reference, see {}", path.display()));
+            failures.push(format!(
+                "{name}: differs from its reference, see {}",
+                path.display()
+            ));
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));

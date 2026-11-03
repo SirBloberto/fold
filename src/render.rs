@@ -157,7 +157,8 @@ impl Renderer {
             .collect();
         if !due.is_empty() {
             let canvas = self.canvas;
-            let (tiles, tape, inputs) = (self.tiles.clone(), self.tape.clone(), self.inputs.clone());
+            let (tiles, tape, inputs) =
+                (self.tiles.clone(), self.tape.clone(), self.inputs.clone());
             let values = Arc::new(self.values.clone());
             let next = AtomicUsize::new(0);
             self.pool.run(move || {
@@ -189,7 +190,11 @@ impl Renderer {
                 let Some(first) = old.iter().zip(line).position(|(a, b)| a != b) else {
                     continue;
                 };
-                let last = old.iter().zip(line).rposition(|(a, b)| a != b).unwrap_or(first);
+                let last = old
+                    .iter()
+                    .zip(line)
+                    .rposition(|(a, b)| a != b)
+                    .unwrap_or(first);
                 old[first..=last].copy_from_slice(&line[first..=last]);
                 let (left, right) = match bounds {
                     Some(b) => (b.left.min(first), (b.left + b.width).max(last + 1)),
@@ -258,9 +263,9 @@ impl Tile {
         if self.window.is_some_and(|window| !window.holds(time)) {
             return true;
         }
-        self.kernel.as_ref().is_some_and(|kernel| {
-            kernel.changes || !self.drawn || (stale && kernel.reacts)
-        })
+        self.kernel
+            .as_ref()
+            .is_some_and(|kernel| kernel.changes || !self.drawn || (stale && kernel.reacts))
     }
 
     fn replan(&mut self, time: f32, canvas: Canvas, tape: &Tape, inputs: &[Range]) -> bool {
@@ -413,11 +418,17 @@ pub fn trace(
         let kernel = Kernel::new(&specialise(tape, &tape.inputs, area, canvas));
         let rows = (0..area.height).filter(|&row| wanted(area.top + row));
         let ys = rows.map(|row| (row, canvas.y(area.top + row)));
-        kernel.run(&mut scratch, values, &xs(area.left, canvas), ys, |row, out| {
-            for i in 0..area.width {
-                visit(area.left + i, area.top + row, out.map(|lanes| lanes[i]));
-            }
-        });
+        kernel.run(
+            &mut scratch,
+            values,
+            &xs(area.left, canvas),
+            ys,
+            |row, out| {
+                for i in 0..area.width {
+                    visit(area.left + i, area.top + row, out.map(|lanes| lanes[i]));
+                }
+            },
+        );
     }
 }
 
@@ -532,7 +543,11 @@ draw circle(8) |> at(sin(TIME) * 10, 0) |> fill(#ffffff)",
         let before = renderer.frame(0.0).to_vec();
         let after = renderer.frame(1.0).to_vec();
         let moved = renderer.changed();
-        assert!(!moved.is_empty() && moved.len() <= 8, "{} tiles changed", moved.len());
+        assert!(
+            !moved.is_empty() && moved.len() <= 8,
+            "{} tiles changed",
+            moved.len()
+        );
         for (i, (a, b)) in before.iter().zip(&after).enumerate() {
             let (x, y) = (i % 256, i / 256);
             let inside = moved.iter().any(|area| {

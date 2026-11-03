@@ -9,9 +9,9 @@ use eval::Declared;
 use maths::Rgba;
 pub use render::Area;
 use render::{Canvas, Renderer};
-use syntax::ast::Program;
 use std::ops::Range;
 use std::sync::Arc;
+use syntax::ast::Program;
 use tape::{Scalar, Tape};
 
 const DEEPEST: f32 = 1000.0;
@@ -101,7 +101,11 @@ impl Picture {
             return Err(format!("there is no input named `{name}`"));
         };
         let channels = match (input.range, value) {
-            (Some((lo, hi)), Value::Num(n)) => vec![if n.is_nan() { lo } else { n.clamp(lo, hi) + 0.0 }],
+            (Some((lo, hi)), Value::Num(n)) => vec![if n.is_nan() {
+                lo
+            } else {
+                n.clamp(lo, hi) + 0.0
+            }],
             (None, Value::Colour([r, g, b, a])) => {
                 let colour = Rgba::from_srgb(r.into(), g.into(), b.into(), a.into()).valid();
                 colour.channels().map(|c| c.known().unwrap_or(0.0)).to_vec()
@@ -140,23 +144,40 @@ impl Picture {
         let (across, down) = (header.width as f32, header.height as f32);
         let width = width.max(1);
         let height = ((down * width as f32 / across).round() as usize).max(1);
-        let zoom = if zoom.is_nan() { 1.0 } else { zoom.clamp(1.0, DEEPEST) };
+        let zoom = if zoom.is_nan() {
+            1.0
+        } else {
+            zoom.clamp(1.0, DEEPEST)
+        };
         let px = across / width as f32 / zoom;
         let inside = |at: f32, full: f32, seen: f32| {
             let room = (full - seen).max(0.0) / 2.0;
-            if at.is_nan() { 0.0 } else { at.clamp(-room, room) + 0.0 }
+            if at.is_nan() {
+                0.0
+            } else {
+                at.clamp(-room, room) + 0.0
+            }
         };
         let middle = [
             inside(middle[0], across, width as f32 * px),
             inside(middle[1], down, height as f32 * px),
         ];
-        let canvas = Canvas { width, height, px, middle };
+        let canvas = Canvas {
+            width,
+            height,
+            px,
+            middle,
+        };
         if canvas == self.canvas {
             return;
         }
         if px != self.canvas.px {
             let compiled = eval::compile(&self.program, px);
-            self.tape = Arc::new(compiled.expect("a picture that loads compiles at every size").tape);
+            self.tape = Arc::new(
+                compiled
+                    .expect("a picture that loads compiles at every size")
+                    .tape,
+            );
         }
         self.canvas = canvas;
         self.zoom = zoom;
@@ -201,15 +222,20 @@ mod tests {
     use super::*;
 
     fn picture(body: &str) -> Picture {
-        load(&format!("~fold v1 64x64
-{body}")).unwrap()
+        load(&format!(
+            "~fold v1 64x64
+{body}"
+        ))
+        .unwrap()
     }
 
     #[test]
     fn inputs_describe_themselves() {
-        let picture = picture("input level: 0..10 = 4
+        let picture = picture(
+            "input level: 0..10 = 4
 input tint = #ff8000
-draw tint * (level / 10)");
+draw tint * (level / 10)",
+        );
         let inputs = picture.inputs();
         assert_eq!(inputs[0].name, "level");
         assert_eq!(inputs[0].range, Some((0.0, 10.0)));
@@ -224,8 +250,10 @@ draw tint * (level / 10)");
 
     #[test]
     fn nums_are_clamped_to_their_range() {
-        let mut picture = picture("input level: 0..1 = 0
-draw #ffffff * level");
+        let mut picture = picture(
+            "input level: 0..1 = 0
+draw #ffffff * level",
+        );
         assert_eq!(picture.frame(0.0)[0], 0x000000);
         picture.set("level", Value::Num(1.0)).unwrap();
         assert_eq!(picture.frame(0.0)[0], 0xffffff);
@@ -239,8 +267,10 @@ draw #ffffff * level");
 
     #[test]
     fn colours_arrive_as_srgb() {
-        let mut picture = picture("input tint = #000000
-draw tint");
+        let mut picture = picture(
+            "input tint = #000000
+draw tint",
+        );
         let orange = [1.0, 128.0 / 255.0, 0.0, 1.0];
         picture.set("tint", Value::Colour(orange)).unwrap();
         let mut literal = self::picture("draw #ff8000");
@@ -271,8 +301,10 @@ draw tint");
 
     #[test]
     fn inputs_survive_a_resize() {
-        let mut picture = picture("input level: 0..1 = 0
-draw #ffffff * level");
+        let mut picture = picture(
+            "input level: 0..1 = 0
+draw #ffffff * level",
+        );
         picture.set("level", Value::Num(1.0)).unwrap();
         picture.resize(16);
         assert_eq!((picture.width(), picture.height()), (16, 16));
@@ -290,7 +322,11 @@ draw #3060ff * (0.5 + 0.5 * sin(POS.x * POS.y / 40))";
         zoomed.zoom(2.0, 16.0, 16.0);
         let zoomed = zoomed.frame(0.0).to_vec();
         for row in 0..64 {
-            assert_eq!(zoomed[row * 64..][..64], large[(row + 64) * 128 + 64..][..64], "row {row}");
+            assert_eq!(
+                zoomed[row * 64..][..64],
+                large[(row + 64) * 128 + 64..][..64],
+                "row {row}"
+            );
         }
     }
 
@@ -305,9 +341,11 @@ draw #3060ff * (0.5 + 0.5 * sin(POS.x * POS.y / 40))";
 
     #[test]
     fn setting_the_wrong_input_fails() {
-        let mut picture = picture("input level: 0..1 = 0
+        let mut picture = picture(
+            "input level: 0..1 = 0
 input tint = #000000
-draw tint * level");
+draw tint * level",
+        );
         assert_eq!(
             picture.set("glow", Value::Num(1.0)),
             Err("there is no input named `glow`".into())

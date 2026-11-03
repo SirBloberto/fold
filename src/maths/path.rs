@@ -1,5 +1,5 @@
-use super::shape::{Bounds, Reach, segment};
 use super::Vec2;
+use super::shape::{Bounds, Reach, segment};
 use crate::tape::Scalar;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,7 +25,9 @@ impl Path {
     }
 
     pub fn end(&self) -> Vec2 {
-        self.pieces.last().map_or(self.start, |piece| piece.points()[2])
+        self.pieces
+            .last()
+            .map_or(self.start, |piece| piece.points()[2])
     }
 
     pub fn with(&self, piece: Piece) -> Path {
@@ -52,7 +54,11 @@ impl Path {
     }
 
     pub fn distance(&self, pt: Vec2) -> Scalar {
-        let nearest = self.pieces.iter().map(|piece| piece.distance(pt)).reduce(|a, b| a.min(b));
+        let nearest = self
+            .pieces
+            .iter()
+            .map(|piece| piece.distance(pt))
+            .reduce(|a, b| a.min(b));
         let Some(nearest) = nearest else {
             return (pt - self.start).length();
         };
@@ -89,7 +95,9 @@ impl Piece {
             Piece::Curve(from, ctrl, to) => curve(pt, from, ctrl, to),
         };
         let [from, _, to] = self.points();
-        let floor = hull(self.points()).distance(pt).unwrap_or(Scalar::from(0.0));
+        let floor = hull(self.points())
+            .distance(pt)
+            .unwrap_or(Scalar::from(0.0));
         let ceiling = (pt - from).length().min((pt - to).length());
         exact.max(floor).min(ceiling)
     }
@@ -296,8 +304,16 @@ mod tests {
     #[test]
     fn curved_outlines_split_where_they_turn_back() {
         let lens = Path::new(point(-60.0, 0.0))
-            .with(Piece::Curve(point(-60.0, 0.0), point(0.0, -80.0), point(60.0, 0.0)))
-            .with(Piece::Curve(point(60.0, 0.0), point(0.0, 80.0), point(-60.0, 0.0)))
+            .with(Piece::Curve(
+                point(-60.0, 0.0),
+                point(0.0, -80.0),
+                point(60.0, 0.0),
+            ))
+            .with(Piece::Curve(
+                point(60.0, 0.0),
+                point(0.0, 80.0),
+                point(-60.0, 0.0),
+            ))
             .closed();
         for y in (-45..=45).step_by(5) {
             for x in (-70..=70).step_by(5) {

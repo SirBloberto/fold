@@ -31,11 +31,19 @@ pub fn call<'a>(name: &str, args: &[Value<'a>], size: maths::Vec2) -> Result<Val
 
         ("circle", [Num(r)]) => {
             let half = maths::vec2(*r, *r);
-            new_shape(ShapeKind::Circle(*r), Bounds::around(half), Reach::around(half))
+            new_shape(
+                ShapeKind::Circle(*r),
+                Bounds::around(half),
+                Reach::around(half),
+            )
         }
         ("rect", [Num(w), Num(h)]) => {
             let half = maths::vec2(*w / 2.0, *h / 2.0);
-            new_shape(ShapeKind::Rect(half), Bounds::around(half), Reach::around(half))
+            new_shape(
+                ShapeKind::Rect(half),
+                Bounds::around(half),
+                Reach::around(half),
+            )
         }
         ("segment", [Vec2(from), Vec2(to)]) => {
             let bounds = Bounds::between(*from, *to);
@@ -76,7 +84,9 @@ fn open<'s>(name: &str, sh: &'s Shape) -> Result<&'s Path, String> {
     match &sh.kind {
         ShapeKind::Path(path) if !path.closed => Ok(path),
         ShapeKind::Path(_) => Err(format!("`{name}` can't add to a path after `close`")),
-        _ => Err(format!("`{name}` adds to a path made with `path`, not to another shape")),
+        _ => Err(format!(
+            "`{name}` adds to a path made with `path`, not to another shape"
+        )),
     }
 }
 

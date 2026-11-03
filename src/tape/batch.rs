@@ -117,9 +117,7 @@ fn execute(steps: &[Step], rows: &mut [Lanes]) {
     for step in steps {
         let out = step.out as usize;
         let (before, rest) = rows.split_at_mut(out);
-        let (target, after) = rest
-            .split_first_mut()
-            .expect("the output row exists");
+        let (target, after) = rest.split_first_mut().expect("the output row exists");
         let read = |arg: u32| -> &Lanes {
             let arg = arg as usize;
             if arg < out {

@@ -36,7 +36,8 @@ impl Slot {
             }
             for row in area.top..area.top + area.height {
                 let start = (row * width + area.left) * 4;
-                self.packed.extend(&self.rgba[start..start + area.width * 4]);
+                self.packed
+                    .extend(&self.rgba[start..start + area.width * 4]);
             }
         }
     }
@@ -107,8 +108,10 @@ pub extern "C" fn inputs(id: usize) -> usize {
         }
         Value::Colour([r, g, b, a]) => format!("{}\tcolour\t{r}\t{g}\t{b}\t{a}", input.name),
     };
-    let lines = with_slot(id, |slot| slot.picture.inputs().into_iter().map(line).collect())
-        .unwrap_or_else(Vec::new);
+    let lines = with_slot(id, |slot| {
+        slot.picture.inputs().into_iter().map(line).collect()
+    })
+    .unwrap_or_else(Vec::new);
     MESSAGE.set(lines.join("\n"));
     lines.len()
 }

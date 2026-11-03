@@ -510,10 +510,10 @@ fn at(message: &str, pos: Pos) -> String {
 mod tests {
     use super::*;
     use crate::render::{self, Canvas, Renderer};
-    use std::sync::Arc;
     use crate::syntax::header::parse_header;
     use crate::syntax::parser::parse;
     use crate::tape::{Kernel, Op, Step};
+    use std::sync::Arc;
 
     const SUN: &str = include_str!("../examples/sun.fld");
     const COOKBOOK: &str = include_str!("../docs/COOKBOOK.md");
@@ -938,7 +938,11 @@ mod tests {
                 let want = reference(col, row, time);
                 for (want, got) in want.iter().zip(got) {
                     let want = want.known().unwrap();
-                    assert_eq!(want.to_bits(), got.to_bits(), "at ({col}, {row}) px {px}: {src}");
+                    assert_eq!(
+                        want.to_bits(),
+                        got.to_bits(),
+                        "at ({col}, {row}) px {px}: {src}"
+                    );
                 }
             });
             for renderer in [&mut folded, &mut live] {
