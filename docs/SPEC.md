@@ -35,7 +35,7 @@ This page is the whole language. The standard library is written in Fold ([prelu
 | num | `80`, `0.5` | |
 | vec2 | `vec2(x, y)` | `.x` `.y` give nums. Any two of `x`/`y`, such as `.yx`, give a vec2. |
 | rgba | `#ffaa00`, `rgba(r, g, b, a)` | `.r` `.g` `.b` `.a` give nums. Three letters, such as `.rgb` or `.bgr`, give an opaque rgba. Four, such as `.bgra`, give an rgba. |
-| shape | `circle`, `rect`, `segment`, `shape(fn)` | `dist(sh, pt)`: negative inside, positive outside. `anchor(sh, anc)`: a point on its bounding box. |
+| shape | `circle`, `rect`, `segment`, `path`, `shape(fn)` | `dist(sh, pt)`: negative inside, positive outside. `anchor(sh, anc)`: a point on its bounding box. |
 | func | `func` names, inline `pt => expr` | Call with `fn(x)`. Inline functions capture the names around them. |
 
 Colours are read and written as **sRGB, 0 to 1, with straight alpha**: `#ff8800` has `.r = 1` and `.a = 1`. Internally they are held as premultiplied linear light, so all blending is physically correct.
@@ -107,6 +107,7 @@ Everything not listed here is defined in the prelude, in Fold.
 | Light | `lit(surface, light)`: the surface as the light shows it. Each colour channel is multiplied by the light's, in linear light, and the surface keeps its alpha. A light's alpha scales its strength, so `#ff8040 * 0.5` is half as bright, and lights add with `+`. `lit(stone, #ffffff)` is the stone unchanged. |
 | Random | `hash(pt)`: a repeatable number in `0..1` for a position. Identical on every engine. |
 | Shapes | `circle(r)`, `rect(w, h)`, `segment(from, to)`, all centred on the origin; `shape(fn)`, where `fn(pt)` returns the true distance to the edge, or less; `dist(sh, pt)` |
+| Paths | `path(start)` starts a path at a point. `line(sh, to)` adds a straight piece and `curve(sh, ctrl, to)` a quadratic Bézier curve, each from the path's end. `close(sh)` joins the end back to the start and makes the path solid: negative inside, using the nonzero rule, so a loop drawn the opposite way inside another cuts a hole. An open path is a line with no inside; give it width with `outline`. |
 | Bounds | `anchor(sh, anc)`: the point at relative position `anc` on the shape's bounding box (`TOP_LEFT` is `(-1, -1)`, `MID` is `(0, 0)`). Exact for built-in shapes; never too small for others. |
 
 ## 9. Grammar

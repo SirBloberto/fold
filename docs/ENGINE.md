@@ -16,7 +16,7 @@ For people implementing Fold. The language itself is defined in [SPEC.md](SPEC.m
 
 ### 2.1 Bounds
 Every shape carries a bounding box, which the engine uses for culling and which `anchor` reads.
-- Built-in shapes have **exact** boxes.
+- Built-in shapes have **exact** boxes, except paths: a path's box surrounds all of its points, including the control points of its curves, so it may be larger than the path.
 - Recognised prelude transforms (`at`, `pin`, `spin`, `mirror`, `scale`, `grow`, `around`) compute their boxes directly from the inner box. A spun box is the box around the rotated corners.
 - Other custom shapes are bounded by interval evaluation. The result may be larger than the shape, but never smaller. A shape with no finite bound covers the whole canvas.
 - `repeat` has no finite bound.
@@ -40,6 +40,7 @@ Any other shape, including every `shape(fn)`, has no reach.
 - All arithmetic is IEEE-754 binary32, with no fused or reordered operations ("fast-math").
 - Native maths functions use the engine's own specified implementations, not the platform's. [float.rs](../src/tape/float.rs) defines them exactly, including every constant and the order of operations: range reduction followed by a fixed polynomial, using only `+ − × ÷`, `floor` and bit operations. `sin` and `cos` are within 10⁻⁷ of the true value for |x| ≤ 8192, `exp` and `log` within 2 units in the last place, `atan2` within 4, and `pow` within 8 × max(1, \|y · ln x\|).
 - `min(a, b)` is `b` when `b < a` or `a` is NaN, and `a` otherwise. `max(a, b)` is `b` when `b > a` or `a` is NaN, and `a` otherwise. So NaN is ignored, and of two equal values, including `-0` and `0`, the first is kept.
+- A path's distance is defined by [path.rs](../src/maths/path.rs), including its order of operations. Each piece's distance is held between the distance to the box around its points and the distance to its nearer end, using `max` then `min`. A closed path counts crossings of a ray towards +x only for points inside its box, splitting curves where they turn up or down and counting each piece from its start height up to, but not including, its end height.
 - `hash` uses exact integer arithmetic on the bits of its input, never floating-point tricks like `fract(sin(x) * 43758)`, which magnify tiny hardware differences into completely different values. Every back end, including the GPU, must return **bit-identical** results from `hash`.
 - `hash(pt)` is defined as: add `0.0` to each component (so `-0.0` becomes `0.0`), take the IEEE-754 bits `x` and `y` as unsigned 32-bit integers, compute `s(x ^ s(y ^ 0x9e3779b9))`, and return the top 24 bits divided by 2²⁴. `s` is the lowbias32 mixer: `h ^= h >> 16; h *= 0x7feb352d; h ^= h >> 15; h *= 0x846ca68b; h ^= h >> 16`, with multiplication wrapping modulo 2³².
 - **The CPU reference engine is bit-exact**: the same file, inputs, time and size give identical pixels everywhere.
@@ -77,6 +78,7 @@ Engines may optimise freely, provided the pixels are identical (§3):
 - skip tiles that interval arithmetic proves are constant, using shape bounds;
 - prune shapes that cannot affect a tile, using their reach (§2.1);
 - keep tiles that don't depend on `TIME` from one frame to the next, until an input changes;
+- plan tiles that do depend on `TIME` again for short windows of time, so moving shapes are pruned from the tiles they cannot reach during each window;
 - treat inputs as constants until the host first changes one, then as values within their declared ranges;
 - recognise common prelude transforms (`at`, `spin`, `around`) and handle them natively.
 

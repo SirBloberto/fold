@@ -3,6 +3,7 @@ mod float;
 mod kernel;
 mod op;
 mod optimise;
+mod quick;
 mod range;
 mod record;
 mod scalar;

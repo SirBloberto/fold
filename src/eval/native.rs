@@ -1,4 +1,7 @@
-use super::value::{ShapeKind, Value, new_shape};
+use std::rc::Rc;
+
+use super::value::{Shape, ShapeKind, Value, new_shape};
+use crate::maths::path::{Path, Piece};
 use crate::maths::shape::{Bounds, Reach};
 use crate::maths::{self, Rgba};
 use crate::syntax::ast::BinOp;
@@ -42,6 +45,16 @@ pub fn call<'a>(name: &str, args: &[Value<'a>], size: maths::Vec2) -> Result<Val
             };
             new_shape(ShapeKind::Segment(*from, *to), bounds, reach)
         }
+        ("path", [Vec2(start)]) => drawn(Path::new(*start)),
+        ("line", [Shape(sh), Vec2(to)]) => {
+            let path = open(name, sh)?;
+            drawn(path.with(Piece::Line(path.end(), *to)))
+        }
+        ("curve", [Shape(sh), Vec2(ctrl), Vec2(to)]) => {
+            let path = open(name, sh)?;
+            drawn(path.with(Piece::Curve(path.end(), *ctrl, *to)))
+        }
+        ("close", [Shape(sh)]) => drawn(open(name, sh)?.closed()),
         ("shape", [Func(fn_)]) => {
             let bounds = Bounds::around(size * 0.5);
             new_shape(ShapeKind::Custom(fn_.clone()), bounds, Reach::Everywhere)
@@ -57,6 +70,23 @@ pub fn call<'a>(name: &str, args: &[Value<'a>], size: maths::Vec2) -> Result<Val
         }
     };
     Ok(result)
+}
+
+fn open<'s>(name: &str, sh: &'s Shape) -> Result<&'s Path, String> {
+    match &sh.kind {
+        ShapeKind::Path(path) if !path.closed => Ok(path),
+        ShapeKind::Path(_) => Err(format!("`{name}` can't add to a path after `close`")),
+        _ => Err(format!("`{name}` adds to a path made with `path`, not to another shape")),
+    }
+}
+
+fn drawn<'a>(path: Path) -> Value<'a> {
+    let bounds = path.bounds();
+    let reach = Reach::Box {
+        min: bounds.min,
+        max: bounds.max,
+    };
+    new_shape(ShapeKind::Path(Rc::new(path)), bounds, reach)
 }
 
 pub fn binary<'a>(op: BinOp, left: Value<'a>, right: Value<'a>) -> Result<Value<'a>, String> {

@@ -22,6 +22,13 @@ impl Bounds {
         }
     }
 
+    pub fn including(self, pt: Vec2) -> Bounds {
+        Bounds {
+            min: vec2(self.min.x.min(pt.x), self.min.y.min(pt.y)),
+            max: vec2(self.max.x.max(pt.x), self.max.y.max(pt.y)),
+        }
+    }
+
     pub fn anchor(self, anc: Vec2) -> Vec2 {
         let mid = (self.min + self.max) * 0.5;
         let half = (self.max - self.min) * 0.5;

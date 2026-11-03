@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use crate::maths::path::Path;
 use crate::maths::shape::{Bounds, Reach};
 use crate::maths::{Rgba, Vec2};
 use crate::syntax::ast::{Expr, Stmt};
@@ -36,6 +37,7 @@ pub enum ShapeKind<'a> {
     Circle(Scalar),
     Rect(Vec2),
     Segment(Vec2, Vec2),
+    Path(Rc<Path>),
     Custom(Rc<Closure<'a>>),
 }
 

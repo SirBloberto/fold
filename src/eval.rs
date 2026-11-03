@@ -414,6 +414,7 @@ impl<'a> Env<'a> {
             ShapeKind::Circle(r) => shape::circle(pt, *r),
             ShapeKind::Rect(half) => shape::rect(pt, *half),
             ShapeKind::Segment(from, to) => shape::segment(pt, *from, *to),
+            ShapeKind::Path(path) => path.distance(pt),
             ShapeKind::Custom(fn_) => match self.apply(fn_, vec![Value::Vec2(pt)], pos)? {
                 Value::Num(d) => d,
                 other => {
@@ -814,6 +815,15 @@ mod tests {
                 "must return a num, not a vec2",
             ),
             ("draw circle(10)", "`draw` needs an rgba, not a shape"),
+            (
+                "let y = circle(10) |> line(vec2(1, 2))",
+                "`line` adds to a path made with `path`, not to another shape",
+            ),
+            (
+                "let y = path(vec2(0, 0)) |> line(vec2(9, 0)) |> close |> curve(vec2(1, 1), vec2(2, 0))",
+                "`curve` can't add to a path after `close`",
+            ),
+            ("let y = path(5)", "can't take (num)"),
             ("OUT = #ffffff", "expected a statement"),
             ("let y = P.x", "unknown name `P`"),
             ("let y = UV.x", "unknown name `UV`"),
@@ -962,6 +972,9 @@ mod tests {
             "draw rgba(1, 1, 1, POS.x / 100)",
             "draw #ffffff * (POS.y / 40)\ndraw #ff000080 + #00ff0080 * (POS.x / 64)",
             "draw #3366ff * -1",
+            "draw path(vec2(-20, -10)) |> curve(vec2(30, -40), vec2(20, 15)) |> line(vec2(-5, 20)) |> close |> fill(#ffaa00)",
+            "draw path(vec2(-25, 0)) |> curve(vec2(0, -30 * sin(TIME)), vec2(25, 0)) |> outline(3) |> glow(#88ccff, 6)",
+            "draw path(vec2(0, -20)) |> line(vec2(20, 0)) |> line(vec2(0, 20)) |> line(vec2(-20, 0)) |> close |> spin(TIME) |> fill(#ffffff)",
             "draw FRAME |> fill(#101820)\ndraw #ffffff * (0 / POS.x)",
         ] {
             same_on_tape(&file(body));

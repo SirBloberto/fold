@@ -12,6 +12,9 @@ pub use output::to_u32;
 use pool::Pool;
 
 const TILE_ROWS: usize = 16;
+const WINDOW: f32 = 0.25;
+const MISSES: u8 = 3;
+const STAGGER: usize = 16;
 
 thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::default();
@@ -19,6 +22,8 @@ thread_local! {
 
 pub struct Renderer {
     canvas: Canvas,
+    tape: Arc<Tape>,
+    inputs: Arc<Vec<Range>>,
     tiles: Arc<Vec<Mutex<Tile>>>,
     pixels: Vec<u32>,
     values: Vec<f32>,
@@ -32,9 +37,20 @@ pub struct Renderer {
 struct Tile {
     area: Area,
     kernel: Option<Kernel>,
+    steady: Option<Kernel>,
+    window: Option<Window>,
     pixels: Vec<u32>,
     drawn: bool,
     fresh: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    phase: f32,
+    lo: f32,
+    hi: f32,
+    steps: usize,
+    misses: u8,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -75,15 +91,17 @@ impl Renderer {
                 *range = Range::of(value);
             }
         }
+        let inputs = Arc::new(inputs);
         let next = AtomicUsize::new(0);
         pool.run({
-            let built = built.clone();
+            let (built, tape, inputs) = (built.clone(), tape.clone(), inputs.clone());
             move || loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&area) = areas.get(index) else {
                     break;
                 };
-                *lock(&built[index]) = Some(Tile::new(&tape, &inputs, area, canvas));
+                let phase = (index % STAGGER) as f32 / STAGGER as f32 * WINDOW;
+                *lock(&built[index]) = Some(Tile::new(&tape, &inputs, area, canvas, phase));
             }
         });
         let tiles = Arc::into_inner(built)
@@ -99,6 +117,8 @@ impl Renderer {
             .collect();
         let mut renderer = Renderer {
             canvas,
+            tape,
+            inputs,
             tiles: Arc::new(tiles),
             pixels: vec![0; canvas.width * canvas.height],
             values: values.to_vec(),
@@ -133,17 +153,17 @@ impl Renderer {
         self.changed.clear();
         let stale = std::mem::take(&mut self.stale);
         let due: Vec<usize> = (0..self.tiles.len())
-            .filter(|&tile| lock(&self.tiles[tile]).due(stale))
+            .filter(|&tile| lock(&self.tiles[tile]).due(stale, time))
             .collect();
         if !due.is_empty() {
             let canvas = self.canvas;
-            let tiles = self.tiles.clone();
+            let (tiles, tape, inputs) = (self.tiles.clone(), self.tape.clone(), self.inputs.clone());
             let values = Arc::new(self.values.clone());
             let next = AtomicUsize::new(0);
             self.pool.run(move || {
                 SCRATCH.with_borrow_mut(|scratch| {
                     while let Some(&tile) = due.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        lock(&tiles[tile]).draw(scratch, &values, canvas);
+                        lock(&tiles[tile]).draw(scratch, &values, canvas, &tape, &inputs);
                     }
                 })
             });
@@ -200,40 +220,104 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Tile {
-    fn new(tape: &Tape, inputs: &[Range], area: Area, canvas: Canvas) -> Tile {
+    fn new(tape: &Tape, inputs: &[Range], area: Area, canvas: Canvas, phase: f32) -> Tile {
         let tape = specialise(tape, inputs, area, canvas);
-        let [r, g, b, _] = tape.ranges;
-        match [r, g, b].map(constant_byte) {
-            [Some(r), Some(g), Some(b)] => Tile {
+        match fill(&tape) {
+            Some(colour) => Tile {
                 area,
                 kernel: None,
-                pixels: vec![(r << 16) | (g << 8) | b; area.width * area.height],
+                steady: None,
+                window: None,
+                pixels: vec![colour; area.width * area.height],
                 drawn: true,
                 fresh: true,
             },
-            _ => Tile {
-                area,
-                kernel: Some(Kernel::new(&tape)),
-                pixels: vec![0; area.width * area.height],
-                drawn: false,
-                fresh: false,
-            },
+            None => {
+                let kernel = Kernel::new(&tape);
+                let window = kernel.changes.then_some(Window {
+                    phase,
+                    lo: f32::NAN,
+                    hi: f32::NAN,
+                    steps: tape.steps.len(),
+                    misses: 0,
+                });
+                Tile {
+                    area,
+                    kernel: Some(kernel),
+                    steady: None,
+                    window,
+                    pixels: vec![0; area.width * area.height],
+                    drawn: false,
+                    fresh: false,
+                }
+            }
         }
     }
 
-    fn due(&self, stale: bool) -> bool {
+    fn due(&self, stale: bool, time: f32) -> bool {
+        if self.window.is_some_and(|window| !window.holds(time)) {
+            return true;
+        }
         self.kernel.as_ref().is_some_and(|kernel| {
             kernel.changes || !self.drawn || (stale && kernel.reacts)
         })
     }
 
-    fn draw(&mut self, scratch: &mut Scratch, values: &[f32], canvas: Canvas) {
+    fn replan(&mut self, time: f32, canvas: Canvas, tape: &Tape, inputs: &[Range]) -> bool {
+        let Some(window) = self.window.filter(|window| !window.holds(time)) else {
+            return false;
+        };
+        let mut window = window.around(time);
+        let mut ranges = inputs.to_vec();
+        ranges[TIME] = Range::between(window.lo, window.hi);
+        let tape = specialise(tape, &ranges, self.area, canvas);
+        let colour = fill(&tape);
+        let worth = colour.is_some() || tape.steps.len() * 4 <= window.steps * 3;
+        window.misses = if worth { 0 } else { window.misses + 1 };
+        if window.misses >= MISSES {
+            self.window = None;
+            if let Some(steady) = self.steady.take() {
+                self.kernel = Some(steady);
+            }
+            return false;
+        }
+        self.window = Some(window);
+        if self.steady.is_none() {
+            self.steady = self.kernel.take();
+        }
+        match colour {
+            Some(colour) => {
+                self.kernel = None;
+                self.pixels.fill(colour);
+                self.drawn = true;
+                self.fresh = true;
+                true
+            }
+            None => {
+                self.kernel = Some(Kernel::new(&tape));
+                false
+            }
+        }
+    }
+
+    fn draw(
+        &mut self,
+        scratch: &mut Scratch,
+        values: &[f32],
+        canvas: Canvas,
+        tape: &Tape,
+        inputs: &[Range],
+    ) {
+        if self.replan(values[TIME], canvas, tape, inputs) {
+            return;
+        }
         let Tile {
             area,
             kernel: Some(kernel),
             pixels,
             drawn,
             fresh,
+            ..
         } = self
         else {
             return;
@@ -271,6 +355,30 @@ fn specialise(tape: &Tape, inputs: &[Range], area: Area, canvas: Canvas) -> Tape
     inputs[X] = Range::between(canvas.x(area.left), canvas.x(area.left + area.width - 1));
     inputs[Y] = Range::between(canvas.y(area.top), canvas.y(area.top + area.height - 1));
     tape.specialise(&inputs)
+}
+
+impl Window {
+    fn holds(self, time: f32) -> bool {
+        self.lo <= time && time <= self.hi
+    }
+
+    fn around(self, time: f32) -> Window {
+        let start = ((time - self.phase) / WINDOW).floor() * WINDOW + self.phase;
+        let lo = start.min(time);
+        Window {
+            lo,
+            hi: (lo + WINDOW).max(time),
+            ..self
+        }
+    }
+}
+
+fn fill(tape: &Tape) -> Option<u32> {
+    let [r, g, b, _] = tape.ranges;
+    match [r, g, b].map(constant_byte) {
+        [Some(r), Some(g), Some(b)] => Some((r << 16) | (g << 8) | b),
+        _ => None,
+    }
 }
 
 fn constant_byte(range: Range) -> Option<u32> {
@@ -342,7 +450,7 @@ mod tests {
         renderer
             .tiles
             .iter()
-            .filter(|tile| lock(tile).due(stale))
+            .filter(|tile| lock(tile).due(stale, renderer.values[TIME]))
             .count()
     }
 

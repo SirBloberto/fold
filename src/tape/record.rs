@@ -1,7 +1,7 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use super::optimise;
+use super::quick::Map;
 use super::range::{self, Range};
 use super::{Op, Scalar, Step, Tape};
 
@@ -10,11 +10,11 @@ thread_local! {
 }
 
 struct Recorder {
-    constant_slots: HashMap<u32, u32>,
+    constant_slots: Map<u32, u32>,
     constants: Vec<(u32, f32)>,
     ranges: Vec<Range>,
-    made_by: HashMap<u32, (Op, [Scalar; 3])>,
-    recorded: HashMap<(Op, [u32; 3]), u32>,
+    made_by: Map<u32, (Op, [Scalar; 3])>,
+    recorded: Map<(Op, [u32; 3]), u32>,
     steps: Vec<Step>,
     inputs: usize,
 }
@@ -22,12 +22,12 @@ struct Recorder {
 impl Recorder {
     fn new(inputs: &[Range]) -> Recorder {
         Recorder {
-            constant_slots: HashMap::new(),
+            constant_slots: Map::default(),
             constants: Vec::new(),
             ranges: inputs.to_vec(),
             inputs: inputs.len(),
-            made_by: HashMap::new(),
-            recorded: HashMap::new(),
+            made_by: Map::default(),
+            recorded: Map::default(),
             steps: Vec::new(),
         }
     }

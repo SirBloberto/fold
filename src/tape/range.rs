@@ -1,3 +1,5 @@
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
 use super::Op;
 use super::float;
 
@@ -173,11 +175,8 @@ pub fn of_op(op: Op, [a, b, c]: [Range; 3]) -> Range {
             hi: a.hi.floor(),
             ..a
         },
-        Op::Sin | Op::Cos => Range {
-            nan: a.nan || !a.is_finite(),
-            minus_zero: true,
-            ..Range::between(-1.0, 1.0).widen()
-        },
+        Op::Sin => wave(a, float::sin, FRAC_PI_2),
+        Op::Cos => wave(a, float::cos, 0.0),
         Op::Exp => {
             let top = above(float::exp(a.hi.max(EXP_NORMAL)));
             Range {
@@ -194,19 +193,21 @@ pub fn of_op(op: Op, [a, b, c]: [Range; 3]) -> Range {
         },
         Op::Min => Range {
             lo: a.lo.min(b.lo),
-            hi: if a.nan || b.nan {
-                a.hi.max(b.hi)
-            } else {
-                a.hi.min(b.hi)
+            hi: match (a.nan, b.nan) {
+                (false, false) => a.hi.min(b.hi),
+                (true, false) => b.hi,
+                (false, true) => a.hi,
+                (true, true) => a.hi.max(b.hi),
             },
             nan: a.nan && b.nan,
             minus_zero: a.minus_zero || b.minus_zero,
         },
         Op::Max => Range {
-            lo: if a.nan || b.nan {
-                a.lo.min(b.lo)
-            } else {
-                a.lo.max(b.lo)
+            lo: match (a.nan, b.nan) {
+                (false, false) => a.lo.max(b.lo),
+                (true, false) => b.lo,
+                (false, true) => a.lo,
+                (true, true) => a.lo.min(b.lo),
             },
             hi: a.hi.max(b.hi),
             nan: a.nan && b.nan,
@@ -254,6 +255,34 @@ pub fn of_op(op: Op, [a, b, c]: [Range; 3]) -> Range {
     }
 }
 
+fn wave(a: Range, value: fn(f32) -> f32, peak: f64) -> Range {
+    let whole = Range {
+        nan: a.nan || !a.is_finite(),
+        minus_zero: true,
+        ..Range::between(-1.0, 1.0).widen()
+    };
+    let narrow = a.lo >= -WAVE_LIMIT && a.hi <= WAVE_LIMIT && (a.hi - a.lo) < 6.0;
+    if a.nan || !narrow {
+        return whole;
+    }
+    let (lo, hi) = (a.lo as f64, a.hi as f64);
+    let edge = 1e-6 * (1.0 + lo.abs().max(hi.abs()));
+    let reaches = |at: f64| {
+        let turns = ((lo - edge - at) / TAU).ceil();
+        at + turns * TAU <= hi + edge
+    };
+    let ends = [value(a.lo), value(a.hi)];
+    let top = if reaches(peak) { 1.0 } else { ends[0].max(ends[1]) + WAVE_SLACK };
+    let bottom = if reaches(peak + PI) { -1.0 } else { ends[0].min(ends[1]) - WAVE_SLACK };
+    Range {
+        minus_zero: true,
+        ..Range::between(bottom.max(-1.0), top.min(1.0))
+    }
+}
+
+const WAVE_LIMIT: f32 = 8192.0;
+const WAVE_SLACK: f32 = 1e-6;
+
 pub const POW_SLACK: f32 = 1.0 / 4096.0;
 
 pub const EXP_NORMAL: f32 = -87.0;
@@ -265,4 +294,73 @@ fn below(x: f32) -> f32 {
 
 fn above(x: f32) -> f32 {
     (0..SLACK_ULPS).fold(x, |x, _| x.next_up())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn holds(range: Range, value: f32) -> bool {
+        if value.is_nan() {
+            range.nan
+        } else {
+            range.lo <= value && value <= range.hi
+        }
+    }
+
+    #[test]
+    fn min_and_max_keep_the_bound_of_the_side_that_cannot_be_nan() {
+        let samples = [f32::NAN, -3.0, -0.5, 0.0, 2.0, 7.0];
+        let ranges = [
+            Range::between(-1.0, 3.0),
+            Range { nan: true, ..Range::between(-1.0, 3.0) },
+            Range::between(2.0, 9.0),
+            Range { nan: true, ..Range::between(-4.0, 0.0) },
+        ];
+        for a in ranges {
+            for b in ranges {
+                let low = of_op(Op::Min, [a, b, Range::ANY]);
+                let high = of_op(Op::Max, [a, b, Range::ANY]);
+                for x in samples.into_iter().filter(|&x| holds(a, x)) {
+                    for y in samples.into_iter().filter(|&y| holds(b, y)) {
+                        assert!(holds(low, float::min(x, y)), "min({x}, {y}) outside {low:?}");
+                        assert!(holds(high, float::max(x, y)), "max({x}, {y}) outside {high:?}");
+                    }
+                }
+            }
+        }
+        let maybe = Range {
+            nan: true,
+            ..Range::ANY
+        };
+        let floor = of_op(Op::Max, [maybe, Range::between(2.0, 5.0), Range::ANY]);
+        assert_eq!((floor.lo, floor.nan), (2.0, false));
+    }
+
+    #[test]
+    fn sine_and_cosine_ranges_hold_every_value_in_a_narrow_input() {
+        let mut seed: u32 = 12345;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        for case in 0..3000 {
+            let centre = (next() - 0.5) * 2.0 * 8000.0 / (1.0 + (case % 7) as f32 * 300.0);
+            let width = next() * next() * 5.9;
+            let input = Range::between(centre - width / 2.0, centre + width / 2.0);
+            for (op, value) in [(Op::Sin, float::sin as fn(f32) -> f32), (Op::Cos, float::cos)] {
+                let range = of_op(op, [input, Range::ANY, Range::ANY]);
+                for i in 0..=400 {
+                    let x = input.lo + (input.hi - input.lo) * i as f32 / 400.0;
+                    let x = x.clamp(input.lo, input.hi);
+                    let got = value(x);
+                    assert!(holds(range, got), "{op:?}({x}) = {got} outside {range:?} for {input:?}");
+                }
+            }
+        }
+        let quarter = of_op(Op::Sin, [Range::between(0.1, 0.2), Range::ANY, Range::ANY]);
+        assert!(quarter.lo > 0.09 && quarter.hi < 0.2, "{quarter:?}");
+        let over_the_top = of_op(Op::Sin, [Range::between(1.5, 1.7), Range::ANY, Range::ANY]);
+        assert_eq!(over_the_top.hi, 1.0);
+    }
 }
