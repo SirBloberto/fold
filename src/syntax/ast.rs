@@ -35,6 +35,7 @@ pub enum StmtKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expr {
+    pub depth: u16,
     pub kind: ExprKind,
     pub pos: Pos,
 }

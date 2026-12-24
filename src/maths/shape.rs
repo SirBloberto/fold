@@ -34,6 +34,58 @@ impl Bounds {
         let half = (self.max - self.min) * 0.5;
         vec2(mid.x + anc.x * half.x, mid.y + anc.y * half.y)
     }
+
+    pub fn moved(self, by: Vec2) -> Self {
+        Self {
+            min: self.min + by,
+            max: self.max + by,
+        }
+    }
+
+    // Collapse an empty axis to its midpoint instead of reversing its anchors.
+    fn ordered(min: Vec2, max: Vec2) -> Self {
+        let mid = (min + max) * 0.5;
+        Self {
+            min: vec2(min.x.min(mid.x), min.y.min(mid.y)),
+            max: vec2(max.x.max(mid.x), max.y.max(mid.y)),
+        }
+    }
+
+    pub fn grown(self, amount: Scalar) -> Self {
+        let d = vec2(amount, amount);
+        Self::ordered(self.min - d, self.max + d)
+    }
+
+    pub fn intersected(self, other: Self) -> Self {
+        Self::ordered(
+            vec2(self.min.x.max(other.min.x), self.min.y.max(other.min.y)),
+            vec2(self.max.x.min(other.max.x), self.max.y.min(other.max.y)),
+        )
+    }
+
+    pub fn spun(self, angle: Scalar) -> Self {
+        let (c, s) = (angle.cos(), angle.sin());
+        let rotate = |p: Vec2| vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+        Self::between(rotate(self.min), rotate(self.max))
+            .including(rotate(vec2(self.min.x, self.max.y)))
+            .including(rotate(vec2(self.max.x, self.min.y)))
+    }
+
+    pub fn radius(self) -> Scalar {
+        vec2(
+            self.min.x.abs().max(self.max.x.abs()),
+            self.min.y.abs().max(self.max.y.abs()),
+        )
+        .length()
+    }
+
+    pub fn mirrored(self) -> Self {
+        let extent = self.min.x.abs().max(self.max.x.abs());
+        Self {
+            min: vec2(-extent, self.min.y),
+            max: vec2(extent, self.max.y),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,15 +162,11 @@ impl Reach {
     pub fn spun(self) -> Reach {
         match self {
             Reach::Everywhere => Reach::Everywhere,
-            Reach::Box { min, max } => {
-                let far_x = min.x.abs().max(max.x.abs());
-                let far_y = min.y.abs().max(max.y.abs());
-                Reach::Ring {
-                    centre: vec2(0.0, 0.0),
-                    inner: self.distance(vec2(0.0, 0.0)).unwrap_or(Scalar::from(0.0)),
-                    outer: vec2(far_x, far_y).length(),
-                }
-            }
+            Reach::Box { min, max } => Reach::Ring {
+                centre: vec2(0.0, 0.0),
+                inner: self.distance(vec2(0.0, 0.0)).unwrap_or(Scalar::from(0.0)),
+                outer: Bounds { min, max }.radius(),
+            },
             Reach::Ring {
                 centre,
                 inner,
@@ -136,10 +184,10 @@ impl Reach {
 
     pub fn mirrored(self) -> Reach {
         match self.boxed() {
-            Reach::Box { min, max } => Reach::Box {
-                min: vec2(min.x.min(-max.x), min.y),
-                max: vec2(max.x.max(-min.x), max.y),
-            },
+            Reach::Box { min, max } => {
+                let Bounds { min, max } = Bounds { min, max }.mirrored();
+                Reach::Box { min, max }
+            }
             other => other,
         }
     }

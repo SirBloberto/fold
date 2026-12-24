@@ -24,14 +24,14 @@ pub struct Scratch {
 }
 
 impl Kernel {
-    pub fn new(tape: &Tape) -> Kernel {
+    pub fn new(tape: Tape) -> Kernel {
         let mut on = vec![0; tape.slots as usize];
         on[X] = ON_X;
         on[Y] = ON_Y;
         on[TIME] = ON_TIME;
         on[INPUTS..tape.inputs.len()].fill(ON_INPUT);
         let (mut frame, mut row, mut column, mut pixel) = (vec![], vec![], vec![], vec![]);
-        for &step in &tape.steps {
+        for step in tape.steps {
             let depends = step.args.iter().fold(0, |d, &arg| d | on[arg as usize]);
             on[step.out as usize] = depends;
             let level = match (depends & ON_X != 0, depends & ON_Y != 0) {
@@ -46,10 +46,10 @@ impl Kernel {
         let reads = |bit: u8| tape.outputs.iter().any(|&out| on[out as usize] & bit != 0);
         Kernel {
             slots: tape.slots,
-            constants: tape.constants.clone(),
+            constants: tape.constants,
             frame,
             row,
-            batch: Batch::new(&column, &pixel, tape.outputs, &by_row),
+            batch: Batch::new(column, pixel, tape.outputs, &by_row),
             changes: reads(ON_TIME),
             reacts: reads(ON_INPUT),
         }

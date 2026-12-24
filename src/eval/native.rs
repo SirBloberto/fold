@@ -7,10 +7,30 @@ use crate::maths::{self, Rgba};
 use crate::syntax::ast::BinOp;
 use crate::tape::Scalar;
 
-pub fn call<'a>(name: &str, args: &[Value<'a>], size: maths::Vec2) -> Result<Value<'a>, String> {
-    use Value::*;
+// Keep lexical name checks and typed dispatch on the same list of functions.
+macro_rules! natives {
+    ($name:ident, $size:ident; $(($id:literal, $params:pat) => $body:expr),* $(,)?) => {
+        pub fn known(name: &str) -> bool {
+            matches!(name, $($id)|*)
+        }
 
-    let result = match (name, args) {
+        pub fn call<'a>($name: &str, args: &[Value<'a>], $size: maths::Vec2) -> Result<Value<'a>, String> {
+            use Value::*;
+            match ($name, args) {
+                $(($id, $params) => Ok($body),)*
+                _ => {
+                    let types: Vec<&str> = args.iter().map(Value::type_name).collect();
+                    Err(format!(
+                        "unknown function `{}`, or it can't take ({})",
+                        $name, types.join(", ")
+                    ))
+                }
+            }
+        }
+    };
+}
+
+natives! { name, size;
         ("sin", [Num(x)]) => Num(x.sin()),
         ("cos", [Num(x)]) => Num(x.cos()),
         ("atan2", [Num(y), Num(x)]) => Num(y.atan2(*x)),
@@ -36,7 +56,7 @@ pub fn call<'a>(name: &str, args: &[Value<'a>], size: maths::Vec2) -> Result<Val
                 Bounds::around(half),
                 Reach::around(half),
             )
-        }
+        },
         ("rect", [Num(w), Num(h)]) => {
             let half = maths::vec2(*w / 2.0, *h / 2.0);
             new_shape(
@@ -44,7 +64,7 @@ pub fn call<'a>(name: &str, args: &[Value<'a>], size: maths::Vec2) -> Result<Val
                 Bounds::around(half),
                 Reach::around(half),
             )
-        }
+        },
         ("segment", [Vec2(from), Vec2(to)]) => {
             let bounds = Bounds::between(*from, *to);
             let reach = Reach::Box {
@@ -52,32 +72,19 @@ pub fn call<'a>(name: &str, args: &[Value<'a>], size: maths::Vec2) -> Result<Val
                 max: bounds.max,
             };
             new_shape(ShapeKind::Segment(*from, *to), bounds, reach)
-        }
+        },
         ("path", [Vec2(start)]) => drawn(Path::new(*start)),
         ("line", [Shape(sh), Vec2(to)]) => {
             let path = open(name, sh)?;
             drawn(path.with(Piece::Line(path.end(), *to)))
-        }
+        },
         ("curve", [Shape(sh), Vec2(ctrl), Vec2(to)]) => {
             let path = open(name, sh)?;
             drawn(path.with(Piece::Curve(path.end(), *ctrl, *to)))
-        }
+        },
         ("close", [Shape(sh)]) => drawn(open(name, sh)?.closed()),
-        ("shape", [Func(fn_)]) => {
-            let bounds = Bounds::around(size * 0.5);
-            new_shape(ShapeKind::Custom(fn_.clone()), bounds, Reach::Everywhere)
-        }
-        ("anchor", [Shape(sh), Vec2(anc)]) => Vec2(sh.bounds.anchor(*anc)),
-
-        _ => {
-            let types: Vec<&str> = args.iter().map(Value::type_name).collect();
-            return Err(format!(
-                "unknown function `{name}`, or it can't take ({})",
-                types.join(", ")
-            ));
-        }
-    };
-    Ok(result)
+        ("shape", [Func(fn_)]) => new_shape(ShapeKind::Custom(fn_.clone()), None, Reach::Everywhere),
+        ("anchor", [Shape(sh), Vec2(anc)]) => Vec2(sh.bounds.unwrap_or_else(|| Bounds::around(size * 0.5)).anchor(*anc)),
 }
 
 fn open<'s>(name: &str, sh: &'s Shape) -> Result<&'s Path, String> {

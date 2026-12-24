@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fold WebGPU checks</title>
+<h1>Fold WebGPU checks</h1>
+<pre id="results">Starting…
+</pre>
+<script type="module">
+import { verify } from "./gpu.mjs";
+const log = document.querySelector("#results");
+try {
+    await verify(result => {
+        log.textContent += typeof result === "string" ? result + "\n" : JSON.stringify(result) + "\n";
+    });
+} catch (error) {
+    log.textContent += error.message;
+    throw error;
+}
+</script>

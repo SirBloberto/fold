@@ -1,7 +1,7 @@
 use std::f32::consts::{FRAC_2_PI, FRAC_PI_2, FRAC_PI_4, LOG2_E, PI, SQRT_2};
 
-const HALF_PI: [f32; 3] = [1.570_312_5, 4.837_512_969_970_703e-4, 7.549_79e-8];
-const LN_2: [f32; 2] = [0.693_359_375, -2.121_944_4e-4];
+const HALF_PI: [f32; 3] = [1.570_312_5, 4.837_513e-4, 7.549_79e-8];
+const LN_2: [f32; 2] = [0.693_359_4, -2.121_944_4e-4];
 
 pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
     if x < lo {
@@ -29,16 +29,43 @@ pub fn flag(yes: bool) -> f32 {
 
 #[inline(always)]
 pub fn sin(x: f32) -> f32 {
-    sine(x, 0.0)
+    sine_reduced(angle(x), 0.0)
 }
 
 #[inline(always)]
 pub fn cos(x: f32) -> f32 {
-    sine(x, 1.0)
+    sine_reduced(angle(x), 1.0)
 }
 
 #[inline(always)]
-fn sine(x: f32, quarter: f32) -> f32 {
+fn angle(x: f32) -> f32 {
+    if x.abs() > DIRECT_ANGLE { reduce(x) } else { x }
+}
+
+pub const DIRECT_ANGLE: f32 = 32768.0;
+
+#[cold]
+fn reduce(x: f32) -> f32 {
+    if !x.is_finite() {
+        return f32::NAN;
+    }
+    const INV_TAU: [u64; 3] = [0x28be60db9391054a, 0x7f09d5f47d4d3770, 0x36d8a5664f10e410];
+    let bits = x.abs().to_bits();
+    let exponent = (bits >> 23) as i32 - 127;
+    let mantissa = (bits & 0x7fffff) | 0x800000;
+    let end = (exponent + 64 - 23) as usize;
+    let word = (end - 1) / 64;
+    let shift = 63 - (end - 1) % 64;
+    let mut scale = INV_TAU[word] >> shift;
+    if word > 0 && shift != 0 {
+        scale |= INV_TAU[word - 1] << (64 - shift);
+    }
+    let turns = scale.wrapping_mul(mantissa as u64) as i64;
+    x.signum() * (turns as f64 * (std::f64::consts::TAU / (1u128 << 64) as f64)) as f32
+}
+
+#[inline(always)]
+pub fn sine_reduced(x: f32, quarter: f32) -> f32 {
     let k = (x * FRAC_2_PI + 0.5).floor();
     let r = ((x - k * HALF_PI[0]) - k * HALF_PI[1]) - k * HALF_PI[2];
     let z = r * r;
@@ -95,7 +122,7 @@ pub fn log(x: f32) -> f32 {
         * f
         - 2.499_999_4e-1)
         * f
-        + 3.333_333_1e-1)
+        + 3.333_333e-1)
         * f
         * z;
     let v = f + (p + LN_2[1] * e - 0.5 * z) + LN_2[0] * e;
@@ -217,6 +244,22 @@ mod tests {
     }
 
     #[test]
+    fn large_angles_stay_in_range() {
+        for exponent in 13..=127 {
+            for i in 0..256u32 {
+                let x = f32::from_bits(((exponent + 127) << 23) | (i * 0x7fffff / 255));
+                let tolerance = if x <= DIRECT_ANGLE { 5e-7 } else { 3e-7 };
+                for v in [x, -x] {
+                    assert!((sin(v) as f64 - (v as f64).sin()).abs() < tolerance, "{v}");
+                    assert!((cos(v) as f64 - (v as f64).cos()).abs() < tolerance, "{v}");
+                }
+            }
+        }
+        assert!(sin(f32::INFINITY).is_nan());
+        assert!(cos(f32::NEG_INFINITY).is_nan());
+    }
+
+    #[test]
     fn sine_and_cosine_are_accurate() {
         for x in sweep(-8192.0, 8192.0, 1_000_000) {
             assert!((sin(x) as f64 - (x as f64).sin()).abs() < 1e-7, "sin({x})");
@@ -251,7 +294,7 @@ mod tests {
 
     #[test]
     fn atan2_is_accurate() {
-        for t in sweep(-3.14, 3.14, 500_000) {
+        for t in sweep(-PI, PI, 500_000) {
             let (y, x) = ((t as f64).sin() as f32 * 3.0, (t as f64).cos() as f32 * 3.0);
             assert!(
                 ulps(atan2(y, x), (y as f64).atan2(x as f64)) <= 4,

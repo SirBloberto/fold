@@ -16,6 +16,7 @@ pub enum Value<'a> {
 }
 
 pub struct Closure<'a> {
+    pub name: Option<&'a str>,
     pub params: Vec<&'a str>,
     pub body: Body<'a>,
     pub captured: Vec<(&'a str, Value<'a>)>,
@@ -28,7 +29,8 @@ pub enum Body<'a> {
 
 pub struct Shape<'a> {
     pub kind: ShapeKind<'a>,
-    pub bounds: Bounds,
+    // Unknown or unbounded shapes use the canvas only when an anchor is read.
+    pub bounds: Option<Bounds>,
     pub reach: Reach,
 }
 
@@ -41,10 +43,14 @@ pub enum ShapeKind<'a> {
     Custom(Rc<Closure<'a>>),
 }
 
-pub fn new_shape<'a>(kind: ShapeKind<'a>, bounds: Bounds, reach: Reach) -> Value<'a> {
+pub fn new_shape<'a>(
+    kind: ShapeKind<'a>,
+    bounds: impl Into<Option<Bounds>>,
+    reach: Reach,
+) -> Value<'a> {
     Value::Shape(Rc::new(Shape {
         kind,
-        bounds,
+        bounds: bounds.into(),
         reach,
     }))
 }

@@ -2,6 +2,55 @@ use std::time::{Duration, Instant, SystemTime};
 
 use fold::Picture;
 
+// minifb ignores alpha. Composite changed regions over black in linear light.
+pub fn preview(picture: &Picture, target: &mut [u32]) {
+    let width = picture.width();
+    for area in picture.changed() {
+        for y in area.top..area.top + area.height {
+            let start = y * width + area.left;
+            let span = start..start + area.width;
+            for (out, &pixel) in target[span.clone()].iter_mut().zip(&picture.pixels()[span]) {
+                *out = on_black(pixel);
+            }
+        }
+    }
+}
+
+fn on_black(pixel: u32) -> u32 {
+    static TABLE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        (0..65536)
+            .map(|i| {
+                let c = (i % 256) as f64 / 255.0;
+                let light = if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                };
+                let v = light * (i / 256) as f64 / 255.0;
+                let srgb = if v <= 0.0031308 {
+                    v * 12.92
+                } else {
+                    1.055 * v.powf(1.0 / 2.4) - 0.055
+                };
+                (srgb * 255.0).round() as u8
+            })
+            .collect()
+    });
+    let [a, r, g, b] = pixel.to_be_bytes();
+    if a == 255 {
+        return pixel & 0xffffff;
+    }
+    let channel = |c: u8| TABLE[a as usize * 256 + c as usize];
+    u32::from_be_bytes([0, channel(r), channel(g), channel(b)])
+}
+
+#[test]
+fn preview_respects_alpha() {
+    assert_eq!(on_black(0xff336699), 0x336699);
+    assert_eq!(on_black(0x80ffffff), 0xbcbcbc);
+    assert_eq!(on_black(0), 0);
+}
+
 const FRAME_BUDGET: Duration = Duration::from_micros(16_667);
 
 pub struct Stats {

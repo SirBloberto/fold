@@ -40,9 +40,11 @@ This page is the whole language. The standard library is written in Fold ([prelu
 
 Colours are read and written as **sRGB, 0 to 1, with straight alpha**: `#ff8800` has `.r = 1` and `.a = 1`. Internally they are held as premultiplied linear light, so all blending is physically correct.
 
-Types are inferred. A function is checked at each call with the types it is given, so `mix` works on nums, vec2s and rgbas alike. Every type error is reported when the file loads.
+Names are checked even inside unused functions. Types are inferred at each call during loading, so `mix` works on nums, vec2s and rgbas alike.
 
 ## 4. Statements
+Input ranges and defaults may use `SIZE` and constants. They cannot depend on `PX`, `POS`, `TIME` or other inputs, even through a helper. Use those values in the drawing code.
+
 | Statement | Meaning |
 |---|---|
 | `input name: min..max = default` | A num the host may set, clamped to the range. `min`, `max` and `default` are constants, with `default` inside the range. |
@@ -108,7 +110,7 @@ Everything not listed here is defined in the prelude, in Fold.
 | Random | `hash(pt)`: a repeatable number in `0..1` for a position. Identical on every engine. |
 | Shapes | `circle(r)`, `rect(w, h)`, `segment(from, to)`, all centred on the origin; `shape(fn)`, where `fn(pt)` returns the true distance to the edge, or less; `dist(sh, pt)` |
 | Paths | `path(start)` starts a path at a point. `line(sh, to)` adds a straight piece and `curve(sh, ctrl, to)` a quadratic Bézier curve, each from the path's end. `close(sh)` joins the end back to the start and makes the path solid: negative inside, using the nonzero rule, so a loop drawn the opposite way inside another cuts a hole. An open path is a line with no inside; give it width with `outline`. |
-| Bounds | `anchor(sh, anc)`: the point at relative position `anc` on the shape's bounding box (`TOP_LEFT` is `(-1, -1)`, `MID` is `(0, 0)`). Exact for built-in shapes; never too small for others. |
+| Bounds | `anchor(sh, anc)`: the point at relative position `anc` on the layout box (`TOP_LEFT` is `(-1, -1)`, `MID` is `(0, 0)`). The box may include empty space. Unknown or unbounded shapes use the canvas. |
 
 ## 9. Grammar
 ```

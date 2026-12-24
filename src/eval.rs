@@ -1,11 +1,17 @@
+#[cfg(test)]
+mod differential;
+mod names;
 mod native;
 mod value;
+pub use names::validate;
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
 use crate::maths::shape::Reach;
 use crate::maths::{self, Rgba, Vec2, shape};
+use crate::render::Canvas;
 use crate::syntax::ast::{Expr, ExprKind, Program, Stmt, StmtKind};
 use crate::syntax::lexer::lex;
 use crate::syntax::parser::parse_prelude;
@@ -45,6 +51,9 @@ impl Prelude {
             canvas: Rgba::CLEAR,
             knobs: Vec::new(),
             declared: Vec::new(),
+            remaining: &Cell::new(usize::MAX),
+            depth: Cell::new(0),
+            within: Vec::new(),
         };
         for stmt in PRELUDE.iter() {
             env.statement(stmt)
@@ -78,11 +87,22 @@ impl Compiled {
     }
 }
 
-pub fn compile(program: &Program, px: f32) -> Result<Compiled, String> {
+#[cfg(test)]
+pub fn compile(program: &Program, canvas: Canvas) -> Result<Compiled, String> {
+    compile_with(program, canvas, crate::Limits::default().compile_work)
+}
+
+pub fn compile_with(program: &Program, canvas: Canvas, work: usize) -> Result<Compiled, String> {
     let (width, height) = (program.header.width as f32, program.header.height as f32);
     let size = maths::vec2(width, height);
     let prelude = Prelude::load(size)?;
-    let across = |length: f32| Range::between(px / 2.0 - length / 2.0, length / 2.0 - px / 2.0);
+    // The rounded raster can extend beyond the document. Include every pan
+    // because moving the view at a fixed scale reuses this tape.
+    let [x, y] = canvas.pan_limit(width, height);
+    let origin = Canvas {
+        middle: [0.0; 2],
+        ..canvas
+    };
     let knobs: usize = program
         .body
         .iter()
@@ -93,8 +113,8 @@ pub fn compile(program: &Program, px: f32) -> Result<Compiled, String> {
         })
         .sum();
     let mut inputs = vec![
-        across(width),
-        across(height),
+        Range::between(origin.x(0) - x, origin.x(canvas.width - 1) + x),
+        Range::between(origin.y(0) - y, origin.y(canvas.height - 1) + y),
         Range::between(0.0, LONGEST_TIME),
     ];
     inputs.resize(INPUTS + knobs, Range::ANY);
@@ -103,10 +123,10 @@ pub fn compile(program: &Program, px: f32) -> Result<Compiled, String> {
         let pixel = Pixel {
             pos: maths::vec2(inputs[X], inputs[Y]),
             time: inputs[TIME],
-            px: Scalar::from(px),
+            px: Scalar::from(canvas.px),
             size,
         };
-        let (canvas, found) = run_with(program, &prelude, pixel, inputs[INPUTS..].to_vec())?;
+        let (canvas, found) = run_with(program, &prelude, pixel, inputs[INPUTS..].to_vec(), work)?;
         declared = found;
         Ok(canvas.channels())
     })?;
@@ -118,7 +138,7 @@ pub fn compile(program: &Program, px: f32) -> Result<Compiled, String> {
 
 #[cfg(test)]
 pub fn run(program: &Program, prelude: &Prelude, pixel: Pixel) -> Result<Rgba, String> {
-    Ok(run_with(program, prelude, pixel, Vec::new())?.0)
+    Ok(run_with(program, prelude, pixel, Vec::new(), usize::MAX)?.0)
 }
 
 fn run_with(
@@ -126,6 +146,7 @@ fn run_with(
     prelude: &Prelude,
     pixel: Pixel,
     knobs: Vec<Scalar>,
+    work: usize,
 ) -> Result<(Rgba, Vec<Declared>), String> {
     let mut env = Env {
         pixel,
@@ -134,6 +155,9 @@ fn run_with(
         canvas: Rgba::CLEAR,
         knobs,
         declared: Vec::new(),
+        remaining: &Cell::new(work),
+        depth: Cell::new(0),
+        within: Vec::new(),
     };
     for stmt in &program.body {
         env.statement(stmt)?;
@@ -146,17 +170,31 @@ enum Input {
     Rgba([f32; 4]),
 }
 
-struct Env<'a> {
+struct Env<'a, 'work> {
     pixel: Pixel,
     globals: &'a [(&'a str, Value<'a>)],
     vars: Vec<(&'a str, Value<'a>)>,
     canvas: Rgba,
     knobs: Vec<Scalar>,
     declared: Vec<Declared>,
+    remaining: &'work Cell<usize>,
+    depth: Cell<usize>,
+    within: Vec<&'a str>,
 }
 
-impl<'a> Env<'a> {
+impl<'a> Env<'a, '_> {
+    fn spend(&self, units: usize, pos: Pos) -> Result<(), String> {
+        let left = self
+            .remaining
+            .get()
+            .checked_sub(units)
+            .ok_or_else(|| at("compilation work budget exceeded", pos))?;
+        self.remaining.set(left);
+        Ok(())
+    }
+
     fn statement(&mut self, stmt: &'a Stmt) -> Result<(), String> {
+        self.spend(self.vars.len() + 1, stmt.pos)?;
         match &stmt.kind {
             StmtKind::Input {
                 name,
@@ -174,6 +212,7 @@ impl<'a> Env<'a> {
             }
             StmtKind::Func { name, params, body } => {
                 let closure = Closure {
+                    name: Some(name),
                     params: params.iter().map(String::as_str).collect(),
                     body: Body::Block(body),
                     captured: self.vars.clone(),
@@ -286,6 +325,22 @@ impl<'a> Env<'a> {
     }
 
     fn expr(&self, expr: &'a Expr) -> Result<Value<'a>, String> {
+        let cost = match &expr.kind {
+            ExprKind::Name(_) | ExprKind::Call { .. } => self.vars.len() + 1,
+            _ => 1,
+        };
+        self.spend(cost, expr.pos)?;
+        let depth = self.depth.get();
+        if depth >= crate::syntax::parser::MAX_DEPTH {
+            return Err(at("evaluation too deeply nested", expr.pos));
+        }
+        self.depth.set(depth + 1);
+        let value = self.evaluate(expr);
+        self.depth.set(depth);
+        value
+    }
+
+    fn evaluate(&self, expr: &'a Expr) -> Result<Value<'a>, String> {
         let value = match &expr.kind {
             ExprKind::Num(n) => Value::Num(Scalar::from(*n)),
             ExprKind::Rgba(hex) => Value::Rgba(Rgba::hex(*hex)),
@@ -316,6 +371,11 @@ impl<'a> Env<'a> {
                         let message = format!("`{name}` is {}, not a func", other.a_type());
                         return Err(at(&message, expr.pos));
                     }
+                    None if self.within.contains(&name.as_str()) => {
+                        let message =
+                            format!("`{name}` calls itself, but a func can't be recursive");
+                        return Err(at(&message, expr.pos));
+                    }
                     None => self.native(name, &args, expr.pos)?,
                 }
             }
@@ -329,11 +389,15 @@ impl<'a> Env<'a> {
                     }
                 }
             }
-            ExprKind::Lambda { param, body } => Value::Func(Rc::new(Closure {
-                params: vec![param.as_str()],
-                body: Body::Expr(body),
-                captured: self.vars.clone(),
-            })),
+            ExprKind::Lambda { param, body } => {
+                self.spend(self.vars.len(), expr.pos)?;
+                Value::Func(Rc::new(Closure {
+                    name: None,
+                    params: vec![param.as_str()],
+                    body: Body::Expr(body),
+                    captured: self.vars.clone(),
+                }))
+            }
         };
         Ok(value)
     }
@@ -353,15 +417,17 @@ impl<'a> Env<'a> {
             return Err(at(&message, pos));
         }
 
-        let transform = self.transform(closure);
-        let given = transform.map(|_| args.clone());
+        self.spend(closure.captured.len() + self.within.len() + 1, pos)?;
         let mut env = Env {
+            remaining: self.remaining,
+            depth: self.depth.clone(),
             pixel: self.pixel,
             globals: self.globals,
             vars: closure.captured.clone(),
             canvas: Rgba::CLEAR,
             knobs: Vec::new(),
             declared: Vec::new(),
+            within: self.within.iter().copied().chain(closure.name).collect(),
         };
         env.vars.extend(closure.params.iter().copied().zip(args));
 
@@ -369,19 +435,23 @@ impl<'a> Env<'a> {
             Body::Block(body) => env.block(body, pos),
             Body::Expr(body) => env.expr(body),
         }?;
-        Ok(match (transform, given) {
-            (Some(name), Some(args)) => reached(name, &args, result),
-            _ => result,
-        })
-    }
-
-    fn transform(&self, closure: &Closure<'a>) -> Option<&'a str> {
-        self.globals.iter().find_map(|(name, value)| match value {
-            Value::Func(known) if std::ptr::eq(&**known, closure) && TRANSFORMS.contains(name) => {
-                Some(*name)
+        if let Value::Shape(made) = &result {
+            // Only the actual prelude closure has these semantics. Files may
+            // reuse its name. Borrow arguments already bound in the call frame.
+            if let Some(name) = closure.name
+                && self
+                    .globals
+                    .iter()
+                    .any(|(_, v)| matches!(v, Value::Func(f) if std::ptr::eq(&**f, closure)))
+            {
+                let start = closure.captured.len();
+                let args = &env.vars[start..start + closure.params.len()];
+                if let Some((bounds, reach)) = geometry(name, args) {
+                    return Ok(value::new_shape(made.kind.clone(), bounds, reach));
+                }
             }
-            _ => None,
-        })
+        }
+        Ok(result)
     }
 
     fn block(&mut self, body: &'a [Stmt], pos: Pos) -> Result<Value<'a>, String> {
@@ -401,6 +471,11 @@ impl<'a> Env<'a> {
     }
 
     fn native(&self, name: &str, args: &[Value<'a>], pos: Pos) -> Result<Value<'a>, String> {
+        if let [Value::Shape(sh), ..] = args
+            && let ShapeKind::Path(path) = &sh.kind
+        {
+            self.spend(path.pieces.len(), pos)?;
+        }
         match (name, args) {
             ("dist", [Value::Shape(sh), Value::Vec2(pt)]) => {
                 Ok(Value::Num(self.dist(sh, *pt, pos)?))
@@ -438,68 +513,61 @@ impl<'a> Env<'a> {
 
 const REACH_SLACK: f32 = 1.0 / 1024.0;
 
-const TRANSFORMS: [&str; 12] = [
-    "at",
-    "pin",
-    "spin",
-    "around",
-    "mirror",
-    "scale",
-    "union",
-    "intersect",
-    "subtract",
-    "smooth_union",
-    "grow",
-    "outline",
-];
+fn geometry(name: &str, args: &[(&str, Value)]) -> Option<(Option<shape::Bounds>, Reach)> {
+    use Value::{Num, Shape, Vec2};
+    use shape::Bounds;
 
-fn reached<'a>(name: &str, args: &[Value<'a>], result: Value<'a>) -> Value<'a> {
-    let Value::Shape(made) = &result else {
-        return result;
+    let [(_, Shape(first)), rest @ ..] = args else {
+        return None;
     };
-    let shape = |i: usize| match args.get(i) {
-        Some(Value::Shape(sh)) => Some(sh.clone()),
-        _ => None,
-    };
-    let num = |i: usize| match args.get(i) {
-        Some(Value::Num(n)) => Some(*n),
-        _ => None,
-    };
-    let Some(first) = shape(0) else {
-        return result;
-    };
-    let inner = first.reach;
-    let reach = match name {
-        "at" => match (num(1), num(2)) {
-            (Some(x), Some(y)) => inner.moved(maths::vec2(x, y)),
-            _ => Reach::Everywhere,
-        },
-        "pin" => match (args.get(1), args.get(2)) {
-            (Some(Value::Vec2(anc)), Some(Value::Vec2(to))) => {
-                inner.moved(*to - first.bounds.anchor(*anc))
-            }
-            _ => Reach::Everywhere,
-        },
-        "spin" | "around" => inner.spun(),
-        "mirror" => inner.mirrored(),
-        "scale" => num(1).map_or(Reach::Everywhere, |k| inner.scaled(k)),
-        "union" => shape(1).map_or(Reach::Everywhere, |other| inner.joined(other.reach)),
-        "intersect" | "subtract" => inner,
-        "smooth_union" => match (shape(1), num(2).and_then(Scalar::known)) {
-            (Some(other), Some(k)) if k > 0.0 => {
-                inner.joined(other.reach).widened(Scalar::from(k / 4.0))
-            }
-            _ => Reach::Everywhere,
-        },
-        "grow" => num(1).map_or(Reach::Everywhere, |r| inner.widened(r)),
-        "outline" => num(1).map_or(Reach::Everywhere, |w| inner.widened(w * 0.5)),
-        _ => return result,
-    };
-    Value::Shape(Rc::new(Shape {
-        kind: made.kind.clone(),
-        bounds: made.bounds,
-        reach,
-    }))
+    let (bounds, reach) = (first.bounds, first.reach);
+    let moved = |by| (bounds.map(|b| b.moved(by)), reach.moved(by));
+    Some(match (name, rest) {
+        ("at", [(_, Num(x)), (_, Num(y))]) => moved(maths::vec2(*x, *y)),
+        ("pin", [(_, Vec2(anc)), (_, Vec2(to))]) => moved(*to - bounds?.anchor(*anc)),
+        ("spin", [(_, Num(a))]) => (bounds.map(|b| b.spun(*a)), reach.spun()),
+        ("around", _) => (
+            bounds.map(|b| {
+                let r = b.radius();
+                Bounds::around(maths::vec2(r, r))
+            }),
+            reach.spun(),
+        ),
+        ("mirror", _) => (bounds.map(Bounds::mirrored), reach.mirrored()),
+        ("scale", [(_, Num(k))]) => (
+            bounds.map(|b| Bounds::between(b.min * *k, b.max * *k)),
+            reach.scaled(*k),
+        ),
+        ("union", [(_, Shape(other))]) => (
+            bounds
+                .zip(other.bounds)
+                .map(|(a, b)| a.including(b.min).including(b.max)),
+            reach.joined(other.reach),
+        ),
+        ("intersect", [(_, Shape(other))]) => (
+            match (bounds, other.bounds) {
+                (Some(a), Some(b)) => Some(a.intersected(b)),
+                _ => bounds.or(other.bounds),
+            },
+            reach,
+        ),
+        ("subtract", _) => (bounds, reach),
+        ("smooth_union", [(_, Shape(other)), (_, Num(k))]) => {
+            let amount = k.known().filter(|v| *v > 0.0)?;
+            (
+                None,
+                reach
+                    .joined(other.reach)
+                    .widened(Scalar::from(amount / 4.0)),
+            )
+        }
+        ("grow", [(_, Num(r))]) => (bounds.map(|b| b.grown(*r)), reach.widened(*r)),
+        ("outline", [(_, Num(w))]) => {
+            let r = *w * 0.5;
+            (bounds.map(|b| b.grown(r)), reach.widened(r))
+        }
+        _ => return None,
+    })
 }
 
 fn at(message: &str, pos: Pos) -> String {
@@ -509,7 +577,7 @@ fn at(message: &str, pos: Pos) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{self, Canvas, Renderer};
+    use crate::render::{self, Renderer};
     use crate::syntax::header::parse_header;
     use crate::syntax::parser::parse;
     use crate::tape::{Kernel, Op, Step};
@@ -566,6 +634,9 @@ mod tests {
             canvas: Rgba::CLEAR,
             knobs: Vec::new(),
             declared: Vec::new(),
+            remaining: &Cell::new(usize::MAX),
+            depth: Cell::new(0),
+            within: Vec::new(),
         };
         for stmt in &program.body {
             env.statement(stmt)?;
@@ -605,8 +676,8 @@ mod tests {
         Rgba::hex(rgba).channels().map(|c| c.known().unwrap())
     }
 
-    fn byte_colour([r, g, b, _]: [f32; 4]) -> u32 {
-        crate::render::to_u32(r, g, b)
+    fn byte_colour([r, g, b, a]: [f32; 4]) -> u32 {
+        crate::render::to_u32(r, g, b, a)
     }
 
     #[test]
@@ -661,7 +732,7 @@ mod tests {
             ("mix(2, 4, 0.5)", 3.0),
             ("smoothstep(0, 1, 0.5)", 0.5),
             ("length(vec2(3, 4))", 5.0),
-            ("DEG * 360", 6.283_185),
+            ("DEG * 360", std::f32::consts::TAU),
             ("(vec2(1, 2) + vec2(3, 4)).y", 6.0),
             ("(vec2(1, 2) * vec2(3, 4)).y", 8.0),
             ("(vec2(6, 8) / vec2(3, 4)).x", 2.0),
@@ -700,6 +771,14 @@ mod tests {
             ("anchor(rect(20, 10), vec2(1, 1)).x", 10.0),
             ("anchor(rect(20, 10), vec2(0, -1)).y", -5.0),
             ("anchor(FRAME, TOP_RIGHT).x", 128.0),
+            ("anchor(circle(10) |> at(20, 0), RIGHT).x", 30.0),
+            ("anchor(rect(20, 10) |> scale(2), RIGHT).x", 20.0),
+            ("anchor(rounded_rect(80, 12, 6), RIGHT).x", 40.0),
+            ("anchor(circle(10) |> grow(-2), LEFT).x", -8.0),
+            (
+                "anchor(circle(10) |> at(20, 0) |> pin(RIGHT, vec2(20, 0)), MID).x",
+                10.0,
+            ),
             ("dist(circle(10) |> at(100, 0), vec2(100, 0))", -10.0),
             (
                 "dist(circle(10) |> at(50, 0) |> mirror, vec2(-50, 0))",
@@ -743,6 +822,41 @@ mod tests {
             ("shade(#000000, 0.3).r", 0.3),
             ("shade(#ffffff, -0.3).r", 0.7),
             ("shade(#80808080, 1).a", 128.0 / 255.0),
+        ]);
+    }
+
+    #[test]
+    fn transformed_anchors_follow_the_layout_box() {
+        check(&[
+            ("anchor(rect(20, 10) |> spin(90 * DEG), RIGHT).x", 5.0),
+            (
+                "anchor(rect(20, 10) |> at(30, 0) |> spin(90 * DEG), BOTTOM).y",
+                40.0,
+            ),
+            ("anchor(circle(3) |> at(7, 4) |> mirror, LEFT).x", -10.0),
+            (
+                "anchor(union(circle(2), circle(3) |> at(7, 0)), MID).x",
+                4.0,
+            ),
+            (
+                "anchor(intersect(circle(6), circle(5) |> at(7, 0)), MID).x",
+                4.0,
+            ),
+            (
+                "anchor(intersect(circle(1), circle(1) |> at(6, 0)), RIGHT).x",
+                3.0,
+            ),
+            ("anchor(subtract(circle(4), circle(2)), BOTTOM).y", 4.0),
+            ("anchor(rect(6, 8) |> around(7), RIGHT).x", 5.0),
+            ("anchor(circle(5) |> outline(4), LEFT).x", -7.0),
+            (
+                "anchor(circle(2) |> repeat(8, 8) |> at(10, 0), RIGHT).x",
+                128.0,
+            ),
+            (
+                "func spin(sh, a) { return circle(7) }\nanchor(rect(1, 2) |> spin(0), RIGHT).x",
+                7.0,
+            ),
         ]);
     }
 
@@ -792,7 +906,15 @@ mod tests {
         for (body, message) in [
             (
                 "func again(x) { return again(x) }\nlet y = again(1)",
-                "unknown function `again`",
+                "`again` calls itself, but a func can't be recursive",
+            ),
+            (
+                "func twirl(x) {\nlet turn = t => twirl(t)\nreturn turn(x)\n}\nlet y = twirl(1)",
+                "`twirl` calls itself, but a func can't be recursive",
+            ),
+            (
+                "let café = 1",
+                "`é` is not ASCII, which only comments may use",
             ),
             (
                 "func double(x) { return x * 2 }\nlet y = double(1, 2)",
@@ -880,15 +1002,22 @@ mod tests {
     #[test]
     fn sun_example_renders() {
         let centre = canvas_at(SUN, maths::vec2(0.0, 0.0)).unwrap();
-        assert_eq!(byte_colour(centre), 0xffaa00);
+        assert_eq!(byte_colour(centre), 0xffffaa00);
         let corner = canvas_at(SUN, maths::vec2(-120.0, -120.0)).unwrap();
         assert_eq!(corner[3], 1.0);
-        assert_ne!(byte_colour(corner), 0xffaa00);
+        assert_ne!(byte_colour(corner), 0xffffaa00);
     }
 
     fn tape_of(src: &str) -> Result<Tape, String> {
-        let tape = compile(&load(src)?, 1.0)?.tape;
-        Ok(tape.specialise(&tape.inputs))
+        let program = load(src)?;
+        let canvas = Canvas {
+            width: program.header.width as usize,
+            height: program.header.height as usize,
+            px: 1.0,
+            middle: [0.0; 2],
+        };
+        let tape = compile(&program, canvas)?.tape;
+        Ok(tape.specialise(tape.inputs.clone()))
     }
 
     fn same_on_tape(src: &str) {
@@ -899,9 +1028,6 @@ mod tests {
     }
 
     fn same_at_scale(src: &str, program: &Program, px: f32) {
-        let compiled = compile(program, px).expect(src);
-        let mut values = compiled.defaults();
-        let tape = compiled.tape;
         let (units_x, units_y) = (program.header.width as f32, program.header.height as f32);
         let canvas = Canvas {
             width: (units_x / px).round() as usize,
@@ -909,6 +1035,9 @@ mod tests {
             px,
             middle: [0.0, 0.0],
         };
+        let compiled = compile(program, canvas).expect(src);
+        let mut values = compiled.defaults();
+        let tape = compiled.tape;
         let (width, height) = (canvas.width, canvas.height);
         let size = maths::vec2(units_x, units_y);
         let prelude = Prelude::load(size).unwrap();
@@ -925,7 +1054,7 @@ mod tests {
             };
             run(program, &prelude, pixel).expect(src).channels()
         };
-        let shared = Arc::new(compile(program, px).unwrap().tape);
+        let shared = Arc::new(compile(program, canvas).unwrap().tape);
         let mut folded = Renderer::new(shared.clone(), canvas, &values, false, 0..height);
         let mut live = Renderer::new(shared, canvas, &values, true, 0..height);
         for time in [0.0, 1.3] {
@@ -956,6 +1085,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rounded_height_matches_the_reference_at_both_edges() {
+        let src = "~fold v1 10x5\ndraw #ffffff * max(abs(POS.y) - 1, 0)";
+        let program = load(src).unwrap();
+        same_at_scale(src, &program, 10.0 / 3.0);
     }
 
     #[test]
@@ -1021,7 +1157,7 @@ draw #ffffff * k",
     #[test]
     fn work_runs_at_the_level_it_depends_on() {
         let src = "draw #ffffff * (sin(TIME) + sin(POS.x) * cos(POS.y) * POS.x)";
-        let kernel = Kernel::new(&tape_of(&file(src)).unwrap());
+        let kernel = Kernel::new(tape_of(&file(src)).unwrap());
         let ops = |steps: &[Step]| steps.iter().map(|step| step.op).collect::<Vec<_>>();
         assert_eq!(ops(&kernel.frame), [Op::Sin]);
         assert_eq!(ops(&kernel.row), [Op::Cos]);
@@ -1032,7 +1168,7 @@ draw #ffffff * k",
 
     #[test]
     fn still_pictures_do_not_change() {
-        let kernel = Kernel::new(&tape_of(&file("draw circle(40) |> fill(#ffaa00)")).unwrap());
+        let kernel = Kernel::new(tape_of(&file("draw circle(40) |> fill(#ffaa00)")).unwrap());
         assert!(!kernel.changes);
     }
 

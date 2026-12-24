@@ -33,6 +33,11 @@ export class Team {
         for (const { worker } of this.bands) worker.postMessage({ kind: "set", name, value });
     }
 
+    release() {
+        for (const worker of this.workers) worker.postMessage({ kind: "unload" });
+        this.bands = [];
+    }
+
     zoom(view) {
         for (const { worker } of this.bands) worker.postMessage({ kind: "zoom", view });
     }
@@ -59,8 +64,9 @@ export class Team {
 }
 
 export class Player {
-    constructor(team) {
+    constructor(team, fold) {
         this.team = team;
+        this.fold = fold;
         this.stills = [];
         this.active = null;
         this.shown = null;
@@ -81,21 +87,32 @@ export class Player {
     }
 
     play(job) {
+        if (this.active !== job) this.release();
         job.origin = performance.now();
         job.start ??= 0;
         this.active = job;
     }
 
     stop(job) {
-        if (this.active === job) this.active = null;
+        if (this.active === job) {
+            this.release();
+            this.active = null;
+        }
+    }
+
+    release() {
+        this.picture?.unload();
+        this.picture = null;
     }
 
     refresh(job) {
+        if (this.active === job) this.release();
         if (this.shown === job) this.shown = null;
     }
 
     set(job, name, value) {
         job.values.set(name, value);
+        if (this.active === job) this.picture?.set(name, value);
         if (this.shown === job) this.team.set(name, value);
     }
 
@@ -105,6 +122,26 @@ export class Player {
     }
 
     async render(job, time) {
+        if (job === this.active && this.fold?.gpu) {
+            if (!this.picture) {
+                this.picture = this.fold.load(job.source);
+                this.picture.resize(job.width);
+                this.picture.zoom(job.view);
+                for (const [name, value] of job.values) this.picture.set(name, value);
+            } else if (job.moved) {
+                this.picture.zoom(job.view);
+            }
+            const start = performance.now();
+            if (this.picture.drawGpu(job.canvas, time)) {
+                if (this.shown) this.team.release();
+                this.shown = null;
+                job.image = null;
+                job.moved = false;
+                await this.picture.pass.gpu.device.queue.onSubmittedWorkDone();
+                if (job === this.active) job.drawn?.(performance.now() - start, null);
+                return;
+            }
+        }
         if (this.shown !== job) {
             this.team.show(job.source, job.width, job.height, job.values, job.view);
             this.shown = job;
@@ -116,7 +153,7 @@ export class Player {
         }
         const start = performance.now();
         const parts = await this.team.frame(time);
-        if (!parts) return;
+        if (!parts || this.shown !== job || (job.still == null && job !== this.active)) return;
         const { canvas, image } = job;
         if (canvas.width !== job.width || canvas.height !== job.height) {
             canvas.width = job.width;

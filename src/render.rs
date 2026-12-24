@@ -6,7 +6,9 @@ use std::ops::Range as Rows;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::Cancellation;
 use crate::tape::{INPUTS, Kernel, LANES, Lanes, Range, Scratch, TIME, Tape, X, Y};
+pub(crate) use output::thresholds;
 use output::to_byte;
 pub use output::to_u32;
 use pool::Pool;
@@ -14,6 +16,7 @@ use pool::Pool;
 const TILE_ROWS: usize = 16;
 const WINDOW: f32 = 0.25;
 const MISSES: u8 = 3;
+const REPLAN: usize = 1000;
 const STAGGER: usize = 16;
 
 thread_local! {
@@ -31,7 +34,17 @@ pub struct Renderer {
     stale: bool,
     changed: Vec<Area>,
     first: bool,
+    last: f32,
+    pace: f32,
     pool: Pool,
+}
+
+#[derive(Clone, Copy)]
+struct Plan<'a> {
+    canvas: Canvas,
+    tape: &'a Tape,
+    inputs: &'a [Range],
+    frames: usize,
 }
 
 struct Tile {
@@ -49,7 +62,7 @@ struct Window {
     phase: f32,
     lo: f32,
     hi: f32,
-    steps: usize,
+    work: usize,
     misses: u8,
 }
 
@@ -69,7 +82,24 @@ pub struct Area {
     pub height: usize,
 }
 
+pub fn estimated_bytes(canvas: Canvas, tape: &Tape) -> Option<usize> {
+    let pixels = canvas.width.checked_mul(canvas.height)?;
+    let tiles = canvas
+        .width
+        .div_ceil(LANES)
+        .checked_mul(canvas.height.div_ceil(TILE_ROWS))?;
+    let instructions = tape
+        .steps
+        .len()
+        .checked_mul(size_of::<crate::tape::Step>())?;
+    let per_tile = instructions.checked_add(size_of::<Tile>() + size_of::<Area>())?;
+    let buffers = pixels.checked_mul(4 * size_of::<u32>())?;
+    let bytes = buffers.checked_add(tiles.checked_mul(per_tile)?)?;
+    (bytes <= isize::MAX as usize).then_some(bytes)
+}
+
 impl Renderer {
+    #[cfg(test)]
     pub fn new(
         tape: Arc<Tape>,
         canvas: Canvas,
@@ -77,6 +107,17 @@ impl Renderer {
         live: bool,
         rows: Rows<usize>,
     ) -> Renderer {
+        Self::build(tape, canvas, values, live, rows, None).unwrap()
+    }
+
+    pub fn build(
+        tape: Arc<Tape>,
+        canvas: Canvas,
+        values: &[f32],
+        live: bool,
+        rows: Rows<usize>,
+        cancel: Option<Cancellation>,
+    ) -> Option<Renderer> {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let pool = Pool::new(cores);
         let areas: Vec<Area> = areas(canvas)
@@ -95,7 +136,11 @@ impl Renderer {
         let next = AtomicUsize::new(0);
         pool.run({
             let (built, tape, inputs) = (built.clone(), tape.clone(), inputs.clone());
+            let cancel = cancel.clone();
             move || loop {
+                if cancel.as_ref().is_some_and(Cancellation::cancelled) {
+                    break;
+                }
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&area) = areas.get(index) else {
                     break;
@@ -104,6 +149,9 @@ impl Renderer {
                 *lock(&built[index]) = Some(Tile::new(&tape, &inputs, area, canvas, phase));
             }
         });
+        if cancel.as_ref().is_some_and(Cancellation::cancelled) {
+            return None;
+        }
         let tiles = Arc::into_inner(built)
             .expect("the pool has finished with the tiles")
             .into_iter()
@@ -126,10 +174,12 @@ impl Renderer {
             stale: false,
             changed: Vec::new(),
             first: true,
+            last: f32::NAN,
+            pace: f32::NAN,
             pool,
         };
         renderer.show_fresh();
-        renderer
+        Some(renderer)
     }
 
     pub fn set(&mut self, slot: usize, value: f32) {
@@ -148,8 +198,15 @@ impl Renderer {
         &self.pixels
     }
 
+    #[cfg(test)]
     pub fn frame(&mut self, time: f32) -> &[u32] {
+        self.draw(time, None);
+        &self.pixels
+    }
+
+    pub fn draw(&mut self, time: f32, cancel: Option<Cancellation>) -> bool {
         self.values[TIME] = time;
+        self.time(time);
         self.changed.clear();
         let stale = std::mem::take(&mut self.stale);
         let due: Vec<usize> = (0..self.tiles.len())
@@ -160,20 +217,54 @@ impl Renderer {
             let (tiles, tape, inputs) =
                 (self.tiles.clone(), self.tape.clone(), self.inputs.clone());
             let values = Arc::new(self.values.clone());
+            let frames = self.frames();
             let next = AtomicUsize::new(0);
+            let stop = cancel.clone();
             self.pool.run(move || {
                 SCRATCH.with_borrow_mut(|scratch| {
                     while let Some(&tile) = due.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        lock(&tiles[tile]).draw(scratch, &values, canvas, &tape, &inputs);
+                        if stop.as_ref().is_some_and(Cancellation::cancelled) {
+                            break;
+                        }
+                        let plan = Plan {
+                            canvas,
+                            tape: &tape,
+                            inputs: &inputs,
+                            frames,
+                        };
+                        lock(&tiles[tile]).draw(scratch, &values, plan);
                     }
                 })
             });
+            if cancel.as_ref().is_some_and(Cancellation::cancelled) {
+                return false;
+            }
             self.show_fresh();
         }
         if std::mem::take(&mut self.first) {
             self.changed = self.tiles.iter().map(|tile| lock(tile).area).collect();
         }
-        &self.pixels
+        true
+    }
+
+    fn time(&mut self, time: f32) {
+        let gap = (time - self.last).min(WINDOW);
+        if gap > 0.0 {
+            self.pace = if self.pace.is_nan() {
+                gap
+            } else {
+                self.pace * 0.9 + gap * 0.1
+            };
+        }
+        self.last = time;
+    }
+
+    fn frames(&self) -> usize {
+        if self.pace > 0.0 {
+            (WINDOW / self.pace).round().max(1.0) as usize
+        } else {
+            1
+        }
     }
 
     fn show_fresh(&mut self) {
@@ -226,7 +317,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Tile {
     fn new(tape: &Tape, inputs: &[Range], area: Area, canvas: Canvas, phase: f32) -> Tile {
-        let tape = specialise(tape, inputs, area, canvas);
+        let tape = specialise(tape, inputs.to_vec(), area, canvas);
         match fill(&tape) {
             Some(colour) => Tile {
                 area,
@@ -238,12 +329,12 @@ impl Tile {
                 fresh: true,
             },
             None => {
-                let kernel = Kernel::new(&tape);
+                let kernel = Kernel::new(tape);
                 let window = kernel.changes.then_some(Window {
                     phase,
                     lo: f32::NAN,
                     hi: f32::NAN,
-                    steps: tape.steps.len(),
+                    work: work(&kernel, area),
                     misses: 0,
                 });
                 Tile {
@@ -268,16 +359,24 @@ impl Tile {
             .is_some_and(|kernel| kernel.changes || !self.drawn || (stale && kernel.reacts))
     }
 
-    fn replan(&mut self, time: f32, canvas: Canvas, tape: &Tape, inputs: &[Range]) -> bool {
+    fn replan(&mut self, time: f32, plan: Plan) -> bool {
         let Some(window) = self.window.filter(|window| !window.holds(time)) else {
             return false;
         };
+        let started = !window.lo.is_nan();
         let mut window = window.around(time);
-        let mut ranges = inputs.to_vec();
+        if !started {
+            self.window = Some(window);
+            return false;
+        }
+        let mut ranges = plan.inputs.to_vec();
         ranges[TIME] = Range::between(window.lo, window.hi);
-        let tape = specialise(tape, &ranges, self.area, canvas);
+        let tape = specialise(plan.tape, ranges, self.area, plan.canvas);
         let colour = fill(&tape);
-        let worth = colour.is_some() || tape.steps.len() * 4 <= window.steps * 3;
+        let kernel = colour.is_none().then(|| Kernel::new(tape));
+        let left = kernel.as_ref().map_or(0, |kernel| work(kernel, self.area));
+        let saved = window.work.saturating_sub(left).saturating_mul(plan.frames);
+        let worth = colour.is_some() || saved >= REPLAN.saturating_mul(plan.tape.steps.len());
         window.misses = if worth { 0 } else { window.misses + 1 };
         if window.misses >= MISSES {
             self.window = None;
@@ -299,23 +398,17 @@ impl Tile {
                 true
             }
             None => {
-                self.kernel = Some(Kernel::new(&tape));
+                self.kernel = kernel;
                 false
             }
         }
     }
 
-    fn draw(
-        &mut self,
-        scratch: &mut Scratch,
-        values: &[f32],
-        canvas: Canvas,
-        tape: &Tape,
-        inputs: &[Range],
-    ) {
-        if self.replan(values[TIME], canvas, tape, inputs) {
+    fn draw(&mut self, scratch: &mut Scratch, values: &[f32], plan: Plan) {
+        if self.replan(values[TIME], plan) {
             return;
         }
+        let canvas = plan.canvas;
         let Tile {
             area,
             kernel: Some(kernel),
@@ -329,10 +422,10 @@ impl Tile {
         };
         let x = xs(area.left, canvas);
         let ys = (0..area.height).map(|row| (row, canvas.y(area.top + row)));
-        kernel.run(scratch, values, &x, ys, |row, [r, g, b, _]| {
+        kernel.run(scratch, values, &x, ys, |row, [r, g, b, a]| {
             let line = &mut pixels[row * area.width..][..area.width];
             for (i, pixel) in line.iter_mut().enumerate() {
-                *pixel = to_u32(r[i], g[i], b[i]);
+                *pixel = to_u32(r[i], g[i], b[i], a[i]);
             }
         });
         *drawn = true;
@@ -355,11 +448,10 @@ fn areas(canvas: Canvas) -> Vec<Area> {
     areas
 }
 
-fn specialise(tape: &Tape, inputs: &[Range], area: Area, canvas: Canvas) -> Tape {
-    let mut inputs = inputs.to_vec();
+fn specialise(tape: &Tape, mut inputs: Vec<Range>, area: Area, canvas: Canvas) -> Tape {
     inputs[X] = Range::between(canvas.x(area.left), canvas.x(area.left + area.width - 1));
     inputs[Y] = Range::between(canvas.y(area.top), canvas.y(area.top + area.height - 1));
-    tape.specialise(&inputs)
+    tape.specialise(inputs)
 }
 
 impl Window {
@@ -378,10 +470,21 @@ impl Window {
     }
 }
 
+fn work(kernel: &Kernel, area: Area) -> usize {
+    kernel.batch.pixel.len() * area.width * area.height
+        + kernel.batch.columns.len() * area.width
+        + kernel.row.len() * area.height
+}
+
 fn fill(tape: &Tape) -> Option<u32> {
-    let [r, g, b, _] = tape.ranges;
+    let [r, g, b, a] = tape.ranges;
+    // Straight RGB varies with alpha even if premultiplied RGB is constant.
+    let alpha = a.single()?;
+    if alpha != 1.0 {
+        return Some(to_u32(r.single()?, g.single()?, b.single()?, alpha));
+    }
     match [r, g, b].map(constant_byte) {
-        [Some(r), Some(g), Some(b)] => Some((r << 16) | (g << 8) | b),
+        [Some(r), Some(g), Some(b)] => Some(0xff000000 | (r << 16) | (g << 8) | b),
         _ => None,
     }
 }
@@ -392,6 +495,11 @@ fn constant_byte(range: Range) -> Option<u32> {
 }
 
 impl Canvas {
+    pub fn pan_limit(&self, width: f32, height: f32) -> [f32; 2] {
+        let room = |units: f32, pixels: usize| (units - pixels as f32 * self.px).max(0.0) / 2.0;
+        [room(width, self.width), room(height, self.height)]
+    }
+
     pub fn x(&self, col: usize) -> f32 {
         (col as f32 + 0.5 - self.width as f32 / 2.0) * self.px + self.middle[0]
     }
@@ -415,7 +523,7 @@ pub fn trace(
 ) {
     let mut scratch = Scratch::default();
     for area in areas(canvas) {
-        let kernel = Kernel::new(&specialise(tape, &tape.inputs, area, canvas));
+        let kernel = Kernel::new(specialise(tape, tape.inputs.clone(), area, canvas));
         let rows = (0..area.height).filter(|&row| wanted(area.top + row));
         let ys = rows.map(|row| (row, canvas.y(area.top + row)));
         kernel.run(
@@ -448,7 +556,7 @@ mod tests {
             px: 1.0,
             middle: [0.0, 0.0],
         };
-        let compiled = compile(&program, 1.0).unwrap();
+        let compiled = compile(&program, canvas).unwrap();
         let values = compiled.defaults();
         Renderer::new(Arc::new(compiled.tape), canvas, &values, true, 0..256)
     }
@@ -473,7 +581,7 @@ mod tests {
             .iter()
             .filter(|tile| lock(tile).kernel.is_none());
         assert_eq!(fills.count(), renderer.tiles.len() - 8);
-        assert_eq!(renderer.pixels[0], 0x101820);
+        assert_eq!(renderer.pixels[0], 0xff101820);
     }
 
     #[test]

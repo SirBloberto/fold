@@ -25,13 +25,26 @@ static TABLE: LazyLock<Table> = LazyLock::new(|| {
     }
 });
 
+pub(crate) fn thresholds() -> &'static [f32; 256] {
+    &TABLE.thresholds
+}
+
 fn bucket(light: f32) -> u32 {
     light.to_bits() >> 16
 }
 
-pub fn to_u32(r: f32, g: f32, b: f32) -> u32 {
+pub fn to_u32(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let (alpha, r, g, b) = if a >= 1.0 {
+        (255, r, g, b)
+    } else {
+        let alpha = (a * 255.0).round() as u32;
+        if alpha == 0 {
+            return 0;
+        }
+        (alpha, r / a, g / a, b / a)
+    };
     let table = &*TABLE;
-    (byte(table, r) << 16) | (byte(table, g) << 8) | byte(table, b)
+    (alpha << 24) | (byte(table, r) << 16) | (byte(table, g) << 8) | byte(table, b)
 }
 
 pub fn to_byte(light: f32) -> u32 {
@@ -129,7 +142,10 @@ mod tests {
     }
 
     #[test]
-    fn channels_are_packed_as_rgb() {
-        assert_eq!(to_u32(1.0, 0.0, 1.0), 0xff00ff);
+    fn channels_are_packed_as_straight_argb() {
+        assert_eq!(to_u32(1.0, 0.0, 1.0, 1.0), 0xffff00ff);
+        assert_eq!(to_u32(0.5, 0.25, 0.0, 0.5), 0x80ffbc00);
+        assert_eq!(to_u32(0.001, 0.0, 0.0, 0.001), 0);
+        assert_eq!(to_u32(0.0, 0.0, 0.0, 0.0), 0);
     }
 }

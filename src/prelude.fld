@@ -44,12 +44,12 @@ func scale(sh, amt) { return shape(pt => dist(sh, pt / amt) * amt) }
 func union(sh, other) { return shape(pt => min(dist(sh, pt), dist(other, pt))) }
 func intersect(sh, other) { return shape(pt => max(dist(sh, pt), dist(other, pt))) }
 func subtract(sh, other) { return shape(pt => max(dist(sh, pt), -dist(other, pt))) }
-func smooth_union(sh, other, amt) {
-    return shape(pt => smooth_min(dist(sh, pt), dist(other, pt), amt))
-}
 func smooth_min(one, two, amt) {
     let blend = clamp(0.5 + 0.5 * (two - one) / amt, 0, 1)
     return mix(two, one, blend) - amt * blend * (1 - blend)
+}
+func smooth_union(sh, other, amt) {
+    return shape(pt => smooth_min(dist(sh, pt), dist(other, pt), amt))
 }
 
 func grow(sh, amt) { return shape(pt => dist(sh, pt) - amt) }

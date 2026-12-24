@@ -40,7 +40,7 @@ Good for animated icons and loaders, UI that reacts to hover or progress, data-d
 
 ## Status
 
-**Early development.** The engine runs the language in SPEC.md, reloads files live and renders on all cores. Each file is compiled once, when it loads, into a flat list of maths steps: every error is reported at load time, and checks that can never fire are removed. The canvas is drawn in tiles, and each tile keeps only the steps that can affect it, so a shape costs nothing where it cannot be seen. Each step runs once per frame, row, column or pixel, depending on what it reads, and tiles that do not depend on `TIME` are drawn once. It also runs in the browser as WebAssembly, with a gallery and a live editor whose sliders drive each file's inputs. It differs from the spec in four ways: a custom shape's bounding box is the whole canvas, so `anchor` and `pin` are exact only for built-in shapes; the 1 MB source limit is not enforced; `set_eased` is not implemented; and the desktop viewer shows every input at its default value. [`examples/`](examples/) has scenes from a five-line eclipse to a black hole, neon signs, meshing gears, stained glass, a kaleidoscope, liquid metal and a living contour map.
+**Early development.** The engine runs the language in SPEC.md, reloads files live and renders on all cores. The engine compiles a file into a flat list of maths steps at load time and recompiles when the raster dimensions or pixel size change. The canvas is drawn in tiles, and each tile keeps only the steps that can affect it, so a shape costs nothing where it cannot be seen. Each step runs once per frame, row, column or pixel, depending on what it reads, and tiles that do not depend on `TIME` are drawn once. It also runs in the browser as WebAssembly, with a gallery and a live editor whose sliders drive each file's inputs. The engine tracks layout bounds through common transforms and shape combinations. Unknown or unbounded shapes use canvas anchors. The desktop viewer shows inputs at their defaults. [`examples/`](examples/) has scenes from a five-line eclipse to a black hole, neon signs, meshing gears, stained glass, a kaleidoscope, liquid metal and a living contour map.
 
 ## Running
 
@@ -59,6 +59,8 @@ cargo run --release -- render examples/blackhole.fld blackhole.png --time 5
 cargo run --release -- render examples/blackhole.fld wallpaper.png --time 5 --width 3840
 ```
 
+PNG and browser output preserve transparency. The desktop viewer previews it over black. For a solid background in every host, start with a draw such as `draw #101820`. Rust callers receive straight sRGB pixels packed as `0xAARRGGBB` from `frame()` and `pixels()`.
+
 ### In the browser
 
 [`web/`](web/) holds the WebAssembly player ([fold.js](web/fold.js)) and the gallery. Build the player, then serve the repository root with any static server and open `/web/`:
@@ -69,6 +71,20 @@ cargo web
 python -m http.server
 ```
 
-The page renders every picture at the screen's full resolution. It splits each frame into bands of rows, one per Web Worker, so the work spreads across the CPU's cores, and each worker sends back only the rectangles whose pixels changed. In the editor, scrolling over the picture zooms in, dragging moves the view and a double-click shows the whole picture again; every zoom is rendered from the source, so edges stay sharp at any depth. A picture that declares `pointer_x` and `pointer_y` inputs, in canvas units, has them set from the mouse, both on its card and in the editor. A picture that declares any of `sound_level`, `sound_bass` and `sound_treble`, each from 0 to 1, gets a button in the editor that drives them from the microphone.
+The gallery uses hardware WebGPU for active playback when available. CPU workers render stills and the first frames while the shader compiles. They take over if preparation fails, the output check fails or the device is lost. The editor shows the active renderer. Open `/web/?cpu` to force CPU rendering.
+
+In the editor, scrolling over the picture zooms in, dragging moves the view and a double-click shows the whole picture again. Every zoom is rendered from the source, so edges stay sharp at any depth. A picture that declares `pointer_x` and `pointer_y` inputs, in canvas units, has them set from the mouse, both on its card and in the editor. A picture that declares any of `sound_level`, `sound_bass` and `sound_treble`, each from 0 to 1, gets a button in the editor that drives them from the microphone.
+
+When embedding Fold, `picture.draw(canvas, time)` starts preparation automatically. Use `await picture.prepareGpu()` to warm up explicitly. It returns a boolean. Use `Fold.start(module, { gpu: false })` for CPU rendering. The `changes()` API, desktop viewer and PNG export use the CPU.
 
 `cargo test` runs the unit tests and the conformance suite in [`tests/conformance`](tests/conformance).
+
+### Engine checks
+
+After building and serving the repository as above, open [the GPU checks](tests/gpu.html) on localhost in a browser with hardware WebGPU. The page compares all 26 examples and seven focused programs against the CPU at four times each. It also checks canvas presentation, resize, zoom, pipeline reuse, shader failure and device loss.
+
+Run `cargo test --workspace --release -- --include-ignored` for the extended differential sweep and `cargo clippy --workspace --all-targets -- -D warnings` for lint checks.
+
+Run `cargo bench --bench engine` to print CSV for three trials of each gallery file. Set `FOLD_WIDTH` to change the default 320-pixel width. Compare per-scene medians on the same machine. Each row measures load plus resize, one first frame, 32 playback frames, one jump to eight seconds and 47 resumed frames. Times are totals in microseconds. File I/O, PNG encoding and display are excluded.
+
+For host budgets, recoverable view changes and cooperative cancellation, see [Engine limits](docs/ENGINE.md#4-limits).

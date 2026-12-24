@@ -21,20 +21,23 @@ pub fn encode(width: usize, height: usize, pixels: &[u32]) -> Vec<u8> {
     let mut header = Vec::new();
     header.extend((width as u32).to_be_bytes());
     header.extend((height as u32).to_be_bytes());
-    header.extend([8, 2, 0, 0, 0]);
+    let alpha = pixels.iter().any(|p| p >> 24 != 255);
+    header.extend([8, if alpha { 6 } else { 2 }, 0, 0, 0]);
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     chunk(&mut png, b"IHDR", &header);
-    chunk(&mut png, b"IDAT", &zlib(&filtered(width, pixels)));
+    chunk(&mut png, b"IDAT", &zlib(&filtered(width, pixels, alpha)));
     chunk(&mut png, b"IEND", &[]);
     png
 }
 
-fn filtered(width: usize, pixels: &[u32]) -> Vec<u8> {
-    let stride = width * 3;
-    let bytes: Vec<u8> = pixels
-        .iter()
-        .flat_map(|&p| [(p >> 16) as u8, (p >> 8) as u8, p as u8])
-        .collect();
+fn filtered(width: usize, pixels: &[u32], alpha: bool) -> Vec<u8> {
+    let channels = if alpha { 4 } else { 3 };
+    let stride = width * channels;
+    let mut bytes = Vec::with_capacity(pixels.len() * channels);
+    for pixel in pixels {
+        let [a, r, g, b] = pixel.to_be_bytes();
+        bytes.extend_from_slice(&[r, g, b, a][..channels]);
+    }
     let mut out = Vec::with_capacity(bytes.len() + bytes.len() / stride.max(1));
     let blank = vec![0; stride];
     for (row, line) in bytes.chunks(stride).enumerate() {
@@ -46,7 +49,7 @@ fn filtered(width: usize, pixels: &[u32]) -> Vec<u8> {
         let options: [Vec<u8>; 3] = [
             line.to_vec(),
             (0..stride)
-                .map(|i| line[i].wrapping_sub(if i < 3 { 0 } else { line[i - 3] }))
+                .map(|i| line[i].wrapping_sub(if i < channels { 0 } else { line[i - channels] }))
                 .collect(),
             (0..stride)
                 .map(|i| line[i].wrapping_sub(above[i]))
@@ -102,7 +105,9 @@ fn zlib(data: &[u8]) -> Vec<u8> {
     bits.push(1, 1);
     bits.push(1, 2);
     let mut head = vec![usize::MAX; 1 << 15];
-    let mut previous = vec![usize::MAX; data.len()];
+    // Keep absolute positions in the links. Search before inserting so the
+    // match exactly WINDOW bytes back is still available on the last lookup.
+    let mut previous = vec![usize::MAX; WINDOW];
     let key = |i: usize| {
         ((data[i] as usize) << 10 ^ (data[i + 1] as usize) << 5 ^ data[i + 2] as usize) & 0x7fff
     };
@@ -122,7 +127,7 @@ fn zlib(data: &[u8]) -> Vec<u8> {
                 if same > length {
                     (length, distance) = (same, i - candidate);
                 }
-                candidate = previous[candidate];
+                candidate = previous[candidate % WINDOW];
             }
         }
         let step = if length >= 3 {
@@ -133,9 +138,9 @@ fn zlib(data: &[u8]) -> Vec<u8> {
             1
         };
         let end = (i + step).min(data.len().saturating_sub(2));
-        for (j, link) in previous.iter_mut().enumerate().take(end).skip(i) {
+        for j in i..end {
             let k = key(j);
-            *link = head[k];
+            previous[j % WINDOW] = head[k];
             head[k] = j;
         }
         i += step;
@@ -287,20 +292,45 @@ mod tests {
     }
 
     #[test]
+    fn history_wraps_without_changing_the_compressed_stream() {
+        // Checksums from the original encoder with full input history.
+        for (period, expected) in [
+            (WINDOW - 1, 0x2b46_ea3b),
+            (WINDOW, 0x3fa1_1da7),
+            (WINDOW + 1, 0xcc92_0351),
+        ] {
+            let mut seed = 1234567u32;
+            let pattern: Vec<u8> = (0..period)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed as u8
+                })
+                .collect();
+            let data: Vec<_> = pattern.into_iter().cycle().take(3 * WINDOW + 17).collect();
+            let stream = zlib(&data);
+            assert_eq!(inflate(&stream), data);
+            assert_eq!(crc32(&stream), expected);
+        }
+    }
+
+    #[test]
     fn pixels_survive_encoding() {
         let (width, height) = (37, 21);
         let pixels: Vec<u32> = (0..width * height)
-            .map(|i| (i as u32).wrapping_mul(0x9e37_79b9) >> 8)
+            .map(|i| (i as u32).wrapping_mul(0x9e37_79b9))
             .collect();
         let png = encode(width, height, &pixels);
         let data = &png[33 + 8..png.len() - 12 - 4];
         let rows = inflate(data);
-        let stride = width * 3;
+        assert_eq!(png[25], 6);
+        let stride = width * 4;
         let mut previous = vec![0u8; stride];
         for (row, line) in rows.chunks(stride + 1).enumerate() {
             let mut decoded = vec![0u8; stride];
             for i in 0..stride {
-                let left = if i < 3 { 0 } else { decoded[i - 3] };
+                let left = if i < 4 { 0 } else { decoded[i - 4] };
                 decoded[i] = match line[0] {
                     0 => line[1 + i],
                     1 => line[1 + i].wrapping_add(left),
@@ -309,8 +339,8 @@ mod tests {
             }
             for x in 0..width {
                 let want = pixels[row * width + x];
-                let got =
-                    u32::from_be_bytes([0, decoded[x * 3], decoded[x * 3 + 1], decoded[x * 3 + 2]]);
+                let got = u32::from_be_bytes(decoded[4 * x..4 * x + 4].try_into().unwrap())
+                    .rotate_right(8);
                 assert_eq!(got, want, "({x}, {row})");
             }
             previous = decoded;

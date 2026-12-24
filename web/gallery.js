@@ -31,11 +31,12 @@ const QUIET = { sound_level: 0.03, sound_bass: 0.12, sound_treble: 0.04 };
 const STILL = 6;
 const LARGEST = 4096;
 const DEEPEST = 1000;
+const DENSEST = 2;
 const WHOLE = { scale: 1, x: 0, y: 0 };
 
 const module = await WebAssembly.compileStreaming(fetch(WASM, { cache: "no-cache" }));
-const fold = await Fold.start(module);
-const player = new Player(new Team(module, Math.min(navigator.hardwareConcurrency || 4, 8)));
+const fold = await Fold.start(module, { gpu: !new URLSearchParams(location.search).has("cpu") });
+const player = new Player(new Team(module, Math.min(navigator.hardwareConcurrency || 4, 8)), fold);
 const sources = new Map(await Promise.all(PIECES.map(async ([name]) => {
     const response = await fetch(`${EXAMPLES}${name}.fld`, { cache: "no-cache" });
     return [name, await response.text()];
@@ -77,23 +78,30 @@ function point(job, size, u, v) {
 
 function sized(job, width) {
     const picture = fold.load(job.source);
-    picture.resize(Math.min(Math.max(1, Math.round(width)), LARGEST));
-    const changed = picture.width !== job.width || picture.height !== job.height;
-    job.width = picture.width;
-    job.height = picture.height;
-    picture.unload();
-    if (changed) player.refresh(job);
-    return changed;
+    try {
+        picture.resize(Math.min(Math.max(1, Math.round(width)), LARGEST));
+        const changed = picture.width !== job.width || picture.height !== job.height;
+        job.width = picture.width;
+        job.height = picture.height;
+        if (changed) player.refresh(job);
+        return changed;
+    } finally {
+        picture.unload();
+    }
+}
+
+function density() {
+    return Math.min(devicePixelRatio, DENSEST);
 }
 
 function cover(element, aspect) {
     const { width, height } = element.getBoundingClientRect();
-    return Math.max(width, height * aspect) * devicePixelRatio;
+    return Math.max(width, height * aspect) * density();
 }
 
 function contain(element, aspect) {
     const { width, height } = element.getBoundingClientRect();
-    return Math.min(width, height * aspect) * devicePixelRatio;
+    return Math.min(width, height * aspect) * density();
 }
 
 function job(source, canvas, extra) {
@@ -122,9 +130,11 @@ const cards = PIECES.map(([name, title, note]) => {
     const still = job(source, canvas, { still: STILL });
     const moving = job(source, canvas, { start: STILL });
     let average = 0;
-    moving.drawn = (spent) => {
+    moving.drawn = (spent, share) => {
+        if ((share === null) !== (moving.gpu === true)) average = 0;
+        moving.gpu = share === null;
         average = average ? average * 0.9 + spent * 0.1 : spent;
-        badge.textContent = `${average.toFixed(1)} ms a frame`;
+        badge.textContent = `${moving.gpu ? "WebGPU" : "CPU"} · ${average.toFixed(1)} ms`;
     };
     link.addEventListener("pointerenter", () => {
         average = 0;
@@ -304,7 +314,12 @@ function hear() {
 }
 
 function fit() {
-    if (current) sized(current, contain(box, aspect));
+    if (!current) return;
+    try {
+        sized(current, contain(box, aspect));
+    } catch (error) {
+        problem.textContent = error.message;
+    }
 }
 
 function compile() {
@@ -325,13 +340,14 @@ function compile() {
     const start = current ? current.start + (performance.now() - current.origin) / 1000 : 0;
     current = job(code.value, view, { start, values: new Map(chosen), view: lens });
     current.drawn = (spent, share) => {
+        if ((sent === null) !== (share === null)) average = 0;
         average = average ? average * 0.9 + spent * 0.1 : spent;
-        sent = sent === null ? share : sent * 0.9 + share * 0.1;
+        sent = share === null || sent === null ? share : sent * 0.9 + share * 0.1;
         const parts = [
             `${current.width} × ${current.height}`,
             `${bytes(code.value).toLocaleString()} bytes`,
             `${average.toFixed(1)} ms a frame`,
-            `${(sent * 100).toFixed(1)}% of pixels sent`,
+            sent === null ? "WebGPU" : `CPU · ${(sent * 100).toFixed(1)}% of pixels sent`,
         ];
         if (lens.scale > 1) parts.push(`zoom ${show(lens.scale)}×`);
         stats.textContent = parts.join(" · ");

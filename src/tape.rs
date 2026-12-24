@@ -1,5 +1,6 @@
 mod batch;
 mod float;
+mod gpu;
 mod kernel;
 mod op;
 mod optimise;
@@ -9,6 +10,7 @@ mod record;
 mod scalar;
 
 pub use batch::{LANES, Lanes};
+pub use gpu::GpuProgram;
 pub use kernel::{Kernel, Scratch};
 pub use op::Op;
 pub use range::Range;

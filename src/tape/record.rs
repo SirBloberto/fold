@@ -13,20 +13,20 @@ struct Recorder {
     constant_slots: Map<u32, u32>,
     constants: Vec<(u32, f32)>,
     ranges: Vec<Range>,
-    made_by: Map<u32, (Op, [Scalar; 3])>,
+    made_by: Vec<Option<(Op, [Scalar; 3])>>,
     recorded: Map<(Op, [u32; 3]), u32>,
     steps: Vec<Step>,
     inputs: usize,
 }
 
 impl Recorder {
-    fn new(inputs: &[Range]) -> Recorder {
+    fn new(inputs: Vec<Range>) -> Recorder {
         Recorder {
             constant_slots: Map::default(),
             constants: Vec::new(),
-            ranges: inputs.to_vec(),
             inputs: inputs.len(),
-            made_by: Map::default(),
+            made_by: vec![None; inputs.len()],
+            ranges: inputs,
             recorded: Map::default(),
             steps: Vec::new(),
         }
@@ -51,8 +51,9 @@ impl Recorder {
         }
     }
 
-    fn new_slot(&mut self, range: Range) -> u32 {
+    fn new_slot(&mut self, range: Range, producer: Option<(Op, [Scalar; 3])>) -> u32 {
         self.ranges.push(range);
+        self.made_by.push(producer);
         self.ranges.len() as u32 - 1
     }
 
@@ -62,7 +63,7 @@ impl Recorder {
             Scalar::Known(n) => match self.constant_slots.get(&n.to_bits()) {
                 Some(&slot) => slot,
                 None => {
-                    let slot = self.new_slot(Range::of(n));
+                    let slot = self.new_slot(Range::of(n), None);
                     self.constant_slots.insert(n.to_bits(), slot);
                     self.constants.push((slot, n));
                     slot
@@ -119,9 +120,8 @@ impl Recorder {
         if let Some(&out) = self.recorded.get(&(op, registers)) {
             return Scalar::Slot(out);
         }
-        let out = self.new_slot(range);
+        let out = self.new_slot(range, Some((op, args)));
         self.recorded.insert((op, registers), out);
-        self.made_by.insert(out, (op, args));
         self.steps.push(Step {
             op,
             args: registers,
@@ -168,14 +168,14 @@ impl Recorder {
         let Scalar::Slot(slot) = value else {
             return false;
         };
-        matches!(self.made_by.get(&slot), Some(&(Op::Floor, [x, _, _])) if x == of)
+        matches!(self.made_by[slot as usize], Some((Op::Floor, [x, _, _])) if x == of)
     }
 
     fn fraction_of(&self, part: Scalar, whole: Scalar) -> bool {
         let Scalar::Slot(slot) = part else {
             return false;
         };
-        let Some(&(Op::Mul, [x, y, _])) = self.made_by.get(&slot) else {
+        let Some((Op::Mul, [x, y, _])) = self.made_by[slot as usize] else {
             return false;
         };
         let other = if x == whole {
@@ -213,13 +213,13 @@ impl Tape {
         body: impl FnOnce(&[Scalar]) -> Result<[Scalar; 4], String>,
     ) -> Result<Tape, String> {
         let placeholders: Vec<Scalar> = (0..inputs.len() as u32).map(Scalar::Slot).collect();
-        RECORDING.set(Some(Recorder::new(inputs)));
+        RECORDING.set(Some(Recorder::new(inputs.to_vec())));
         let result = body(&placeholders);
         let recorder = RECORDING.take().expect("the recorder is still set");
         Ok(recorder.finish(result?, true))
     }
 
-    pub fn specialise(&self, inputs: &[Range]) -> Tape {
+    pub fn specialise(&self, inputs: Vec<Range>) -> Tape {
         let mut recorder = Recorder::new(inputs);
         let mut values: Vec<Scalar> = (0..self.slots).map(Scalar::Slot).collect();
         for &(slot, n) in &self.constants {

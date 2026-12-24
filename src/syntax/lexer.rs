@@ -69,6 +69,9 @@ impl Lexer<'_> {
             '#' => return self.rgba(),
             '0'..='9' => self.num(c),
             'a'..='z' | 'A'..='Z' | '_' => return self.word(c),
+            _ if !c.is_ascii() => {
+                return Err(format!("`{c}` is not ASCII, which only comments may use"));
+            }
             _ => return Err(format!("unexpected `{c}`")),
         };
         Ok(token)

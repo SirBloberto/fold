@@ -15,18 +15,23 @@ pub struct Batch {
 }
 
 impl Batch {
-    pub fn new(columns: &[Step], pixel: &[Step], outputs: [u32; 4], by_row: &[bool]) -> Batch {
+    pub fn new(
+        mut columns: Vec<Step>,
+        mut pixel: Vec<Step>,
+        outputs: [u32; 4],
+        by_row: &[bool],
+    ) -> Batch {
         let slots = by_row.len();
-        let steps: Vec<&Step> = columns.iter().chain(pixel).collect();
+        let steps = columns.iter().chain(&pixel);
         let mut made_here = vec![false; slots];
         let mut last_use = vec![0; slots];
-        for (i, step) in steps.iter().enumerate() {
+        for (i, step) in steps.clone().enumerate() {
             made_here[step.out as usize] = true;
             for arg in step.args {
                 last_use[arg as usize] = i;
             }
         }
-        for step in columns {
+        for step in &columns {
             if last_use[step.out as usize] >= columns.len() {
                 last_use[step.out as usize] = usize::MAX;
             }
@@ -39,7 +44,7 @@ impl Batch {
         row_of[X] = Some(0);
         let mut rows = 1;
         let (mut fixed, mut changing) = (Vec::new(), Vec::new());
-        let read = steps.iter().flat_map(|step| step.args).chain(outputs);
+        let read = steps.flat_map(|step| step.args).chain(outputs);
         for slot in read {
             let slot = slot as usize;
             if row_of[slot].is_none() && !made_here[slot] {
@@ -55,35 +60,30 @@ impl Batch {
         }
 
         let mut free = Vec::new();
-        let mut placed = Vec::new();
-        for (i, step) in steps.iter().enumerate() {
+
+        for (i, step) in columns.iter_mut().chain(&mut pixel).enumerate() {
             let args = step
                 .args
                 .map(|arg| row_of[arg as usize].expect("an argument has a row"));
-            let mut released = Vec::new();
-            for (n, arg) in step.args.iter().enumerate() {
-                let arg = *arg as usize;
-                let first = !step.args[..n].contains(&step.args[n]);
-                if made_here[arg] && last_use[arg] == i && first {
-                    released.push(row_of[arg].expect("an argument has a row"));
-                }
-            }
+            // Reserve the output before releasing inputs so they cannot alias.
             let out = free.pop().unwrap_or_else(|| {
                 rows += 1;
                 rows - 1
             });
-            free.extend(released);
+            for (n, arg) in step.args.iter().enumerate() {
+                let arg = *arg as usize;
+                let first = !step.args[..n].contains(&step.args[n]);
+                if made_here[arg] && last_use[arg] == i && first {
+                    free.push(row_of[arg].expect("an argument has a row"));
+                }
+            }
             row_of[step.out as usize] = Some(out);
-            placed.push(Step {
-                op: step.op,
-                args,
-                out,
-            });
+            step.args = args;
+            step.out = out;
         }
 
-        let pixel = placed.split_off(columns.len());
         Batch {
-            columns: placed,
+            columns,
             pixel,
             rows: rows as usize,
             fixed,
@@ -140,6 +140,16 @@ macro_rules! by_op {
 }
 
 pub fn apply(op: Op, a: &Lanes, b: &Lanes, c: &Lanes, out: &mut Lanes) {
+    if matches!(op, Op::Sin | Op::Cos)
+        && !a.iter().fold(false, |large, x| {
+            large | (x.abs() > super::float::DIRECT_ANGLE)
+        })
+    {
+        let quarter = if op == Op::Sin { 0.0 } else { 1.0 };
+        return each(a, b, c, out, |x, _, _| {
+            super::float::sine_reduced(x, quarter)
+        });
+    }
     by_op!(op, a, b, c, out,
         Add Sub Mul Div Neg Sqrt Abs Floor Sin Cos Exp Pow Atan2
         Min Max Clamp ToLinear ToSrgb Hash IsNan AtMost Select Hint)

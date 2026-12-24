@@ -2,7 +2,22 @@ use super::ast::{BinOp, Expr, ExprKind, Program, Stmt, StmtKind};
 use super::header::Header;
 use super::token::{Pos, Spanned, Token};
 
-const MAX_DEPTH: usize = 256;
+pub const MAX_DEPTH: usize = 256;
+
+fn node(kind: ExprKind, pos: Pos) -> Result<Expr, String> {
+    let depth = 1 + match &kind {
+        ExprKind::Binary { left, right, .. } => left.depth.max(right.depth),
+        ExprKind::Call { args, .. } => args.iter().map(|arg| arg.depth).max().unwrap_or(0),
+        ExprKind::Lambda { body, .. }
+        | ExprKind::Negate(body)
+        | ExprKind::Field { target: body, .. } => body.depth,
+        ExprKind::Name(_) | ExprKind::Rgba(_) | ExprKind::Num(_) => 0,
+    };
+    if usize::from(depth) > MAX_DEPTH {
+        return Err(error_at("too deeply nested", pos));
+    }
+    Ok(Expr { kind, pos, depth })
+}
 
 pub fn parse(header: Header, tokens: Vec<Spanned>) -> Result<Program, String> {
     let body = Parser::new(tokens, false).statements(Token::Eof)?;
@@ -166,13 +181,13 @@ impl Parser {
         self.visible.push(param.clone());
         let body = self.expr()?;
         self.visible.pop();
-        Ok(Expr {
-            kind: ExprKind::Lambda {
+        node(
+            ExprKind::Lambda {
                 param,
                 body: Box::new(body),
             },
             pos,
-        })
+        )
     }
 
     fn binary(&mut self, min_strength: u8) -> Result<Expr, String> {
@@ -186,14 +201,14 @@ impl Parser {
             self.skip_newlines();
             let right = self.binary(strength + 1)?;
             let pos = left.pos;
-            left = Expr {
-                kind: ExprKind::Binary {
+            left = node(
+                ExprKind::Binary {
                     op,
                     left: Box::new(left),
                     right: Box::new(right),
                 },
                 pos,
-            };
+            )?;
         }
 
         Ok(left)
@@ -213,10 +228,7 @@ impl Parser {
                 self.bump();
                 args.extend(self.list(Self::expr)?);
             }
-            expr = Expr {
-                kind: ExprKind::Call { name, args },
-                pos,
-            };
+            expr = node(ExprKind::Call { name, args }, pos)?;
         }
 
         Ok(expr)
@@ -240,10 +252,7 @@ impl Parser {
         self.enter()?;
         let inner = self.unary()?;
         self.leave();
-        Ok(Expr {
-            kind: ExprKind::Negate(Box::new(inner)),
-            pos,
-        })
+        node(ExprKind::Negate(Box::new(inner)), pos)
     }
 
     fn postfix(&mut self) -> Result<Expr, String> {
@@ -253,13 +262,13 @@ impl Parser {
             self.bump();
             let field = self.name()?;
             let pos = expr.pos;
-            expr = Expr {
-                kind: ExprKind::Field {
+            expr = node(
+                ExprKind::Field {
                     target: Box::new(expr),
                     field,
                 },
                 pos,
-            };
+            )?;
         }
 
         Ok(expr)
@@ -296,7 +305,7 @@ impl Parser {
             }
             _ => return Err(self.error("expected a value")),
         };
-        Ok(Expr { kind, pos })
+        node(kind, pos)
     }
 
     fn list<T>(&mut self, item: impl Fn(&mut Self) -> Result<T, String>) -> Result<Vec<T>, String> {

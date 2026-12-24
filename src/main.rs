@@ -34,7 +34,7 @@ fn render(args: &[String]) -> Result<(), String> {
     let source = std::fs::read_to_string(input).map_err(|e| format!("{input}: {e}"))?;
     let mut picture = fold::load(&source).map_err(|e| format!("{input}: {e}"))?;
     if let Some(width) = width {
-        picture.resize(width);
+        picture.resize(width)?;
     }
     std::fs::write(output, picture.png(time)).map_err(|e| format!("{output}: {e}"))
 }
@@ -48,16 +48,18 @@ fn view(path: &str) -> Result<(), String> {
 
     let start = Instant::now();
     let mut stats = viewer::Stats::new();
+    let mut preview = vec![0; width * height];
     while window.is_open() && !window.is_key_down(Key::Escape) {
         live.refresh();
 
         let time = start.elapsed().as_secs_f32();
         let frame = Instant::now();
-        let pixels = live.picture.frame(time);
+        live.picture.frame(time);
+        viewer::preview(&live.picture, &mut preview);
         stats.record(frame.elapsed());
 
         window
-            .update_with_buffer(pixels, width, height)
+            .update_with_buffer(&preview, width, height)
             .map_err(|e| format!("could not update the window: {e}"))?;
     }
     Ok(())
